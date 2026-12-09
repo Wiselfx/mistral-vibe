@@ -50,13 +50,30 @@ is never rewritten.**
   re-reads more than `MISS_NOISE_FLOOR_TOKENS` of what the turn before it had
   cached raises a notice naming the tokens and the extra cost.
 
-**Not yet done, and the next step if prefix churn matters more: deferred tool
-definitions.** A new tool still changes the request's tool array, which sits in
-the prefix. Pi avoids it by keeping the array fixed and describing arriving tools
-as content. Vibe has the ingredients (`CatalogPlacement::Instructions` already
-carries catalogs as notes, and `run_typescript` already hides most tools behind
-`search_tool_functions`), so the work is a protocol for deferred definitions in
-the adapters, not a redesign.
+**The tool array is written once per session, too.** A tool that arrives after
+the session's first request joins the program catalog instead of the flat list
+(`features/deferred_tools.rs`): the model reaches it through `run_typescript`,
+`search_tool_functions` finds it, and the tool section's new line reaches the
+model as the same kind of note. Exposure a host sets for a tool the session
+already knows is left alone — that is a decision, not an arrival — and a session
+with programs off keeps the tool where the host put it, since a tool the model
+cannot call is worse than a re-read. Pi does the same thing with provider-native
+deferred definitions and `tool_addition` blocks; Vibe's equivalent is the program
+catalog it already had.
+
+`skill` is the one built-in that can still appear mid-session, because
+`skills.mode = when_configured` waits for a non-empty catalog. `enabled` now
+offers it from the first request; the default stays as it was, because offering
+a tool with nothing to load costs every session that has no skills.
+
+Measured with `tests/prefix_diff.rs` (six scenarios, prefix compared byte for
+byte against the previous request):
+
+| scenario, second turn | before | after |
+| --- | --- | --- |
+| instructions edited | prompt rewritten, 4,142/18,873 bytes kept | prompt kept, 8,458/18,950 |
+| skill arrives | prompt **and** tools changed, 51/21,553 | prompt kept, tools kept (8,458/18,917) |
+| MCP tools arrive | prompt **and** tools changed, 4,196/18,887 | prompt kept, tools kept (8,458/18,917) |
 
 ## Consequences
 

@@ -16,11 +16,14 @@ const MAX_SKILL_NAME_SUGGESTIONS: usize = 3;
 
 /// Whether the Session exposes the `skill` tool and its rules.
 ///
-/// `Enabled` and `WhenConfigured` expose them only while the catalog is not
-/// empty, so an agent with no skills is never offered a tool that has nothing
-/// to load. `WhenConfigured` is the default, so settings recorded before this
-/// field existed keep their behavior. `Disabled` exposes nothing and rejects a
-/// non-empty catalog.
+/// `Enabled` offers the `skill` tool from the session's first request, whether
+/// or not a skill is loadable yet. `WhenConfigured` waits for a non-empty
+/// catalog, so an agent with no skills is never offered a tool that has nothing
+/// to load; it is the default, so settings recorded before this field existed
+/// keep their behavior. The difference matters to a provider's prompt cache: a
+/// tool that appears in the flat list mid-session sits in the request's tool
+/// array, and a change there re-bills everything behind the cached prefix.
+/// `Disabled` exposes nothing and rejects a non-empty catalog.
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum Mode {
@@ -42,7 +45,8 @@ impl Mode {
     pub(crate) fn exposes<'a>(self, skills: impl IntoIterator<Item = &'a SkillDefinition>) -> bool {
         match self {
             Self::Disabled => false,
-            Self::WhenConfigured | Self::Enabled => skills.into_iter().next().is_some(),
+            Self::Enabled => true,
+            Self::WhenConfigured => skills.into_iter().next().is_some(),
         }
     }
 }

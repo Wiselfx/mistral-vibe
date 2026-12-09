@@ -175,12 +175,35 @@ pub(crate) fn system_prompt_update_note(
     const MAX_ADDED_CHARS: usize = 8_000;
     let known: HashSet<&str> = previous.lines().map(str::trim_end).collect();
     let mut added = String::new();
+    // A section heading the note already carries, so a bare new line reads as
+    // part of something instead of arriving on its own.
+    let mut heading: Option<&str> = None;
+    let mut carried_heading: Option<&str> = None;
     for line in next.lines().map(str::trim_end) {
-        if line.trim().is_empty() || known.contains(line) {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
             continue;
+        }
+        if known.contains(line) {
+            if trimmed.starts_with('#') {
+                heading = Some(line);
+            }
+            continue;
+        }
+        if trimmed.starts_with('#') {
+            heading = Some(line);
+        } else if let Some(current) = heading
+            && carried_heading != Some(current)
+        {
+            added.push_str(current);
+            added.push('\n');
+            carried_heading = Some(current);
         }
         added.push_str(line);
         added.push('\n');
+        if trimmed.starts_with('#') {
+            carried_heading = Some(line);
+        }
     }
     let added = added.trim_end();
     if added.is_empty() || added.len() > MAX_ADDED_CHARS {

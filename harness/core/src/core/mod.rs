@@ -208,6 +208,10 @@ pub(crate) fn reconfigure_in_place(
     state: &mut HarnessState,
     update: HarnessConfigUpdate,
 ) -> Result<(), CoreError> {
+    // A tool the session has not seen yet joins the program catalog rather than
+    // the model's flat tool list, so its arrival costs a note instead of the
+    // history behind it.
+    let update = features::deferred_tools::defer_late_tools(state.config(), update);
     let rebuild_system_prompt = configuration_update_changes_system_prompt(state.config(), &update);
     // Build and validate the whole next configuration before touching state so
     // this operation remains locally atomic as well as session-atomic.

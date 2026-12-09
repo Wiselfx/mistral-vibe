@@ -127,11 +127,10 @@ fn a_catalog_change_between_turns_keeps_the_cached_messages() {
     assert_messages_kept(&cached, &request_prefix(&second), "catalog changed");
 }
 
-/// A server's tools arriving mid-session do add to the tool catalog the
-/// provider formats, which nothing can avoid. They must not touch a message
-/// the provider already cached.
+/// A server's tools arriving mid-session join the program catalog, so the tool
+/// array the provider cached does not move, and the arrival is named after it.
 #[test]
-fn tools_arriving_between_turns_keep_the_cached_messages() {
+fn tools_arriving_between_turns_leave_the_cached_prefix_alone() {
     let first = turn(start(), "hello");
     let cached = request_prefix(&first);
     let state = reply(first, "hi");
@@ -152,8 +151,13 @@ fn tools_arriving_between_turns_keep_the_cached_messages() {
     let second = turn(state, "again");
     let after = request_prefix(&second);
 
-    assert_ne!(cached.tools, after.tools, "the new tool reaches the model");
-    assert_messages_kept(&cached, &after, "tools arrived");
+    assert_prefix_kept(&cached, &after, "tools arrived");
+    // The arrival is named where the prompt names tool groups; the functions
+    // themselves stay behind `search_tool_functions`.
+    let named = after.messages[cached.messages.len()..]
+        .iter()
+        .any(|message| message.to_string().contains("acme"));
+    assert!(named, "the model never learned the tool arrived");
 }
 
 #[test]

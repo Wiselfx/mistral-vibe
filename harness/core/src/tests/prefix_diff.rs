@@ -78,6 +78,10 @@ fn fingerprint(text: &str) -> String {
     format!("{hash:016x}")
 }
 
+fn before_len(before: &Option<Sent>) -> usize {
+    before.as_ref().map_or(0, |sent| sent.messages.len())
+}
+
 struct Case {
     name: &'static str,
     run: fn(),
@@ -204,6 +208,34 @@ fn skill_arrival() {
     report("skill_arrival", 2, before.as_ref(), &now);
 }
 
+/// An MCP server's tools arriving mid-session as program-only: callable through
+/// `run_typescript`, never in the model's flat tool list.
+fn tool_arrival_programmatic() {
+    let mut before: Option<Sent> = None;
+    let step = turn(start(), "hello");
+    let now = sent(&step);
+    report("tool_arrival_programmatic", 1, before.as_ref(), &now);
+    before = Some(now);
+    let state = reply(step, "hi");
+    let state = reconfigure(
+        state,
+        update(json!({"capabilities": {"tool_groups": [{
+            "name": "acme",
+            "description": "Acme",
+            "tools": [{
+                "name": "acme_lookup",
+                "description": "Look something up",
+                "input_schema": {"type": "object"},
+                "exposure": "programmatic"
+            }]
+        }]}})),
+    )
+    .expect("the change applies");
+    let step = turn(state, "again");
+    let now = sent(&step);
+    report("tool_arrival_programmatic", 2, before.as_ref(), &now);
+}
+
 /// An MCP server's tools arriving mid-session.
 fn tool_arrival() {
     let mut before: Option<Sent> = None;
@@ -229,6 +261,40 @@ fn tool_arrival() {
     let step = turn(state, "again");
     let now = sent(&step);
     report("tool_arrival", 2, before.as_ref(), &now);
+    for message in now.messages.iter().skip(before_len(&before)) {
+        println!("NOTE|tool_arrival|{message}");
+    }
+}
+
+/// A skill arriving while the session offers `skill` from its first request:
+/// the same catalog change, without a tool appearing.
+fn skill_arrival_stable() {
+    let mut base = config();
+    let mut value = serde_json::to_value(&base.settings.tools.skills).unwrap();
+    value["mode"] = json!("enabled");
+    base.settings.tools.skills = serde_json::from_value(value).unwrap();
+    let mut before: Option<Sent> = None;
+    let step = advance(
+        initial_state(base).expect("the session opens"),
+        user_message("hello", UserMessageMode::Queue),
+    )
+    .expect("the turn starts");
+    let now = sent(&step);
+    report("skill_arrival_stable", 1, before.as_ref(), &now);
+    before = Some(now);
+    let state = reply(step, "hi");
+    let state = reconfigure(
+        state,
+        update(json!({"capabilities": {"skills": [{
+            "name": "review",
+            "description": "Review a change",
+            "path": "/skills/review/SKILL.md"
+        }]}})),
+    )
+    .expect("the change applies");
+    let step = turn(state, "again");
+    let now = sent(&step);
+    report("skill_arrival_stable", 2, before.as_ref(), &now);
 }
 
 const CASES: [Case; 5] = [
@@ -247,5 +313,7 @@ fn dump_prefix_per_scenario() {
         (case.run)();
     }
     tool_arrival();
+    tool_arrival_programmatic();
+    skill_arrival_stable();
     println!("PREFIX|done");
 }
