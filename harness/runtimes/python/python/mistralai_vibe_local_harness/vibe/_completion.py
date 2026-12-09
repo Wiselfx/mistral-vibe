@@ -50,7 +50,10 @@ from mistralai_vibe_local_harness.vibe._runtime_config import (
     ProviderStreamDelta,
     RequestSentTelemetry,
 )
-from mistralai_vibe_local_harness.vibe._session_metadata import provider_metadata
+from mistralai_vibe_local_harness.vibe._session_metadata import (
+    prompt_cache_key,
+    provider_metadata,
+)
 from mistralai_vibe_local_harness.vibe.adapters._aws_errors import (
     refuses_aws_credential,
 )
@@ -462,6 +465,7 @@ async def _call_provider(
             route,
             stream=True,
             metadata=metadata,
+            cache_key=prompt_cache_key(request_config),
             on_retry=on_retry,
             on_delta=on_delta,
             malformed=malformed,

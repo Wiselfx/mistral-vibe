@@ -30,6 +30,19 @@ class SessionMetadata:
         return metadata
 
 
+def prompt_cache_key(config: LocalRuntimeAdapterConfig) -> str | None:
+    """The conversation a request belongs to, for a provider that keys its prompt
+    cache on one (Mistral's ``prompt_cache_key``).
+
+    The session id, not the turn: the cache is only reusable while the prefix
+    stays the same, which is the same condition as staying in one conversation.
+    ``None`` when the host supplied no session identity, so a request made under
+    some other configuration sends no key rather than a wrong one.
+    """
+    source = config.completion_metadata
+    return source.session_id if isinstance(source, SessionMetadata) else None
+
+
 def provider_metadata(
     config: LocalRuntimeAdapterConfig, purpose: CompletionPurpose, iteration: int
 ) -> Mapping[str, str] | None:

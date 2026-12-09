@@ -118,6 +118,7 @@ async def execute_mistral_completion(
     *,
     stream: bool = True,
     metadata: Mapping[str, str] | None = None,
+    cache_key: str | None = None,
     on_retry: ProviderRetryObserver | None = None,
     on_delta: ProviderDeltaObserver | None = None,
     malformed: MalformedToolCalls | None = None,
@@ -209,6 +210,11 @@ async def execute_mistral_completion(
             kwargs["max_tokens"] = max_tokens
         if metadata:
             kwargs["metadata"] = dict(metadata)
+        if cache_key:
+            # Mistral's cache affinity hint: the same key on every request of a
+            # conversation raises the chance the API finds the prefix it already
+            # computed. Stable per session, never per turn.
+            kwargs["prompt_cache_key"] = cache_key
         if headers := config.request_headers():
             kwargs["http_headers"] = headers
         if sdk_tools:
