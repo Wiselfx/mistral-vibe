@@ -8,7 +8,7 @@ use serde::Deserialize;
 use serde_json::Value;
 use tokio::sync::mpsc;
 
-use crate::app::{App, Status};
+use crate::app::{App, Severity, Status};
 use crate::cli::StartupResume;
 use crate::commands::compact;
 use crate::commands::retry;
@@ -966,7 +966,13 @@ pub fn apply_notification(app: &mut App, client: &Arc<Client>, event: &Notificat
             if app.subagents.viewed_subagent_id.is_none() {
                 app.session.tokens = (current, max);
             }
+            // Read before the snapshot is replaced: a miss is what this turn
+            // re-read of what the last one had already cached.
+            let cache_miss = stats.cache_miss(&app.session.stats);
             app.session.stats = stats;
+            if let Some(miss) = cache_miss.filter(crate::server::CacheMiss::noticeworthy) {
+                ui::notice::show(app, Severity::Warning, &miss.message(), crate::server::MISS_NOTICE_SECS);
+            }
             // The `/context` app, when open, re-reads so its estimates follow the new reading.
             crate::context_app::refresh(app, client);
         }

@@ -13,6 +13,7 @@ use crate::app::{App, Severity};
 use crate::post_ready::{self, AccountReads};
 use crate::transcript::local;
 use crate::ui;
+use crate::server::format_rate;
 use crate::utils::text::format_count_markdown;
 
 pub(super) const DATA_RETENTION_MESSAGE: &str = "## Your Data Helps Improve Mistral AI\n\nAt Mistral AI, we're committed to delivering the best possible experience. When you use Mistral models on our API, your interactions may be collected to improve our models, ensuring they stay cutting-edge, accurate, and helpful.\n\nManage your data settings [here](https://chat.mistral.ai/work?profile_dialog=privacy)";
@@ -93,8 +94,16 @@ pub(super) fn status_text(app: &App) -> String {
     } else {
         String::new()
     };
+    let session_hit = stats.session_cache_hit_rate().map_or_else(
+        || "-".to_owned(),
+        |rate| format!("{} of the prompt", format_rate(rate)),
+    );
+    let last_turn_hit = stats.last_turn_cache_hit_rate().map_or_else(
+        || "-".to_owned(),
+        |rate| format!("{} of the prompt", format_rate(rate)),
+    );
     format!(
-        "## Agent Statistics\n\n- **Steps**: {}\n- **Session Prompt Tokens**: {}{session_cached}\n- **Session Completion Tokens**: {}\n- **Session Total LLM Tokens**: {}\n- **Last Turn Tokens**: {}{last_turn_cached}\n- **Cost**: ${:.4}",
+        "## Agent Statistics\n\n- **Steps**: {}\n- **Session Prompt Tokens**: {}{session_cached}\n- **Session Completion Tokens**: {}\n- **Session Total LLM Tokens**: {}\n- **Session Cache Hit Rate**: {session_hit}\n- **Last Turn Tokens**: {}{last_turn_cached}\n- **Last Turn Cache Hit Rate**: {last_turn_hit}\n- **Cost**: ${:.4}",
         format_count_markdown(stats.steps),
         format_count_markdown(stats.session_prompt_tokens),
         format_count_markdown(stats.session_completion_tokens),
