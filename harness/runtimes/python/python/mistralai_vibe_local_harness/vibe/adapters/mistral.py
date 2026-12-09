@@ -97,7 +97,8 @@ from mistralai_vibe_local_harness.vibe.completion_profile import (
 # models, so every request keeps at most 8 images.
 _MAX_REQUEST_IMAGES = 8
 _DROPPED_IMAGE_TEXT = (
-    f"[Image removed: only the {_MAX_REQUEST_IMAGES} most recent images are sent]"
+    f"[Image removed: only the first {_MAX_REQUEST_IMAGES} images of a session are "
+    "sent. Ask the user to attach it again if you need to see it]"
 )
 
 # Mistral's in-band signal that it aborted a generation part way.
@@ -656,19 +657,24 @@ def _message_payload(
     raise TypeError(f"Unsupported message type: {type(message).__name__}")
 
 
-def _keep_recent_images(
+def _keep_first_images(
     payloads: list[ChatCompletionStreamRequestMessageTypedDict],
 ) -> list[ChatCompletionStreamRequestMessageTypedDict]:
-    """Replace every image before the `_MAX_REQUEST_IMAGES` most recent ones
-    with a text chunk, in place, so the request stays within the API's limit.
+    """Replace every image after the `_MAX_REQUEST_IMAGES` first ones with a text
+    chunk, in place, so the request stays within the API's limit.
+
+    Counted from the start of the session, not the end: keeping the most recent
+    images rewrites a message the model was already sent every time one more
+    arrives, which invalidates the provider's prompt cache from that message on.
+    Dropped this way, an image is dropped the turn it arrives, and never after.
     """
     kept = 0
-    for payload in reversed(payloads):
+    for payload in payloads:
         content = payload.get("content")
         if not isinstance(content, list):
             continue
-        for index in range(len(content) - 1, -1, -1):
-            if cast(dict[str, Any], content[index]).get("type") != "image_url":
+        for index, block in enumerate(content):
+            if cast(dict[str, Any], block).get("type") != "image_url":
                 continue
             if kept < _MAX_REQUEST_IMAGES:
                 kept += 1
@@ -759,7 +765,7 @@ def _sdk_inputs(
     stream: bool,
 ) -> tuple[list[Any], list[Any]]:
     message_adapter, tool_adapter = _SDK_ADAPTERS[stream]
-    payloads = _keep_recent_images([
+    payloads = _keep_first_images([
         _message_payload(message, replay_reasoning=replay_reasoning)
         for message in messages
     ])
