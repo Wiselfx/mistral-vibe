@@ -12,7 +12,12 @@ pub(crate) fn configuration_update_changes_system_prompt(
     current: &HarnessConfig,
     update: &HarnessConfigUpdate,
 ) -> bool {
-    update.system_instructions.is_some()
+    // Resent instructions that say the same thing change nothing about the
+    // prompt, and treating them as a change costs the history its cache.
+    update
+        .system_instructions
+        .as_deref()
+        .is_some_and(|text| text != current.system_instructions)
         || update.capabilities.is_some()
         || update.plugins.is_some()
         || update.settings.as_ref().is_some_and(|settings| {

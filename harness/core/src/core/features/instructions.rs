@@ -8,7 +8,7 @@
 //! live key and drops every other note, so Core bounds the live set when a note
 //! is admitted, and checks that new settings still leave room for a summary.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -157,6 +157,47 @@ pub(crate) fn upsert_note_given(
         InstructionsNote::Overwrite { key, carried: text },
         overwrite,
     )
+}
+
+/// The note that delivers a mid-session system prompt change, so the first
+/// message — the prefix the provider reads its KV cache from — is never
+/// rewritten. Carries only the lines the new prompt adds: a change is usually
+/// a section that appeared, and repeating the whole prompt as a note would
+/// cost more tokens than the cache miss it avoids. `None` when nothing was
+/// added, when what was added is already noted, or when the change is too
+/// large to carry, which leaves the caller its in-place rewrite.
+pub(crate) fn system_prompt_update_note(
+    state: &HarnessState,
+    previous: &str,
+    next: &str,
+) -> Option<StoredMessage> {
+    const KEY: &str = "core.system_prompt";
+    const MAX_ADDED_CHARS: usize = 8_000;
+    let known: HashSet<&str> = previous.lines().map(str::trim_end).collect();
+    let mut added = String::new();
+    for line in next.lines().map(str::trim_end) {
+        if line.trim().is_empty() || known.contains(line) {
+            continue;
+        }
+        added.push_str(line);
+        added.push('\n');
+    }
+    let added = added.trim_end();
+    if added.is_empty() || added.len() > MAX_ADDED_CHARS {
+        return None;
+    }
+    let held = live_note_texts(state).get(KEY).copied().flatten();
+    let text = note_text(state, KEY, added);
+    if held == Some(text.as_str()) {
+        return None;
+    }
+    Some(upsert_note_given(
+        state,
+        KEY.to_string(),
+        added,
+        text,
+        held.is_some(),
+    ))
 }
 
 /// The plain note that delivers `content` for `key`, as compaction carries it.

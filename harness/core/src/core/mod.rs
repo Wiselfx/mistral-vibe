@@ -83,7 +83,6 @@ use std::sync::Arc;
 use crate::core::compiled_config::CompiledConfig;
 use crate::core::config::HarnessConfigUpdate;
 use crate::core::error::CoreError;
-use crate::core::features::catalogs::CatalogPlacement;
 use crate::core::features::compaction::{
     CompactionLimits, EstimateCorrection, RequestMeasurements, corrected_request_tokens,
     next_turn_compaction_unfit,
@@ -218,27 +217,37 @@ pub(crate) fn reconfigure_in_place(
     let rebuild_system_prompt = rebuild_system_prompt
         || state.resolved_tools().tool_group_inventory_prompt_section()
             != next.resolved_tools().tool_group_inventory_prompt_section();
-    // Rewriting the system prompt in place invalidates the provider KV cache for
-    // the whole history. A catalog change takes this path when the catalogs live
-    // in the system prompt. When the catalogs are instructions
-    // (`CatalogPlacement::Instructions`), the system prompt is rewritten only
-    // when its own text changes; a catalog change is appended as instructions
-    // before the next Turn, context command or compaction.
+    // The history's first message is the prefix the provider reads its KV cache
+    // from, so rewriting it in place invalidates the cache for every token of
+    // the history behind it. It is written once, when the session takes its
+    // first message, and a prompt change reaches the model as a note appended
+    // before the next Turn instead, the way every other instructions update
+    // does. Only a change too large to carry as a note falls back to the
+    // in-place rewrite.
+    let previous_system_prompt = state.generated_system_prompt();
     let system_prompt = generated_system_prompt(
         next.config(),
         next.resolved_tools().tool_group_inventory_prompt_section(),
     );
-    let keeps_system_prompt = next.config().settings.context.catalogs
-        == CatalogPlacement::Instructions
-        && system_prompt == state.generated_system_prompt();
-    let patched_messages =
+    let keeps_system_prompt = system_prompt == previous_system_prompt;
+    let (patched_messages, system_prompt_note) =
         if rebuild_system_prompt && !state.context.is_empty() && !keeps_system_prompt {
-            Some(patched_system_prompt(
-                state.context.messages(),
-                system_prompt,
-            )?)
+            match instructions::system_prompt_update_note(
+                state,
+                &previous_system_prompt,
+                &system_prompt,
+            ) {
+                Some(note) => (None, Some(note)),
+                None => (
+                    Some(patched_system_prompt(
+                        state.context.messages(),
+                        system_prompt,
+                    )?),
+                    None,
+                ),
+            }
         } else {
-            None
+            (None, None)
         };
     let measurements = carried_measurements(
         &state.config().settings.context,
@@ -269,6 +278,9 @@ pub(crate) fn reconfigure_in_place(
         .retain_recent(state.config().settings.context.notifications.recent_ids);
     if tool_catalog_changed {
         state.mark_tool_catalog_changed();
+    }
+    if let Some(note) = system_prompt_note {
+        instructions::push_note(state, note)?;
     }
     if let Some(messages) = patched_messages {
         state.context.replace_messages(messages);

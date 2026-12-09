@@ -146,7 +146,7 @@ class VertexAnthropicAdapter(AnthropicAdapter):
         if enable_streaming:
             payload["stream"] = True
 
-        self._add_cache_control_to_last_user_message(converted_messages)
+        self._add_cache_control_to_recent_boundaries(converted_messages)
 
         headers = {
             "Content-Type": "application/json",

@@ -50,6 +50,10 @@ THINKING_BINDING_BETA = "thinking-binding-controls-2026-08-01"
 THINKING_BLOCK_BINDING: dict[str, Any] = {"prefix_mismatch_behavior": "drop_block"}
 
 # The HTTP status of each transient error type, so an error event inside a
+# The most cache breakpoints Anthropic reads in one request. The system block
+# takes one, so the rest spread over the messages.
+_CACHE_BREAKPOINTS = 4
+
 # stream is retried like the same error before the stream. 529 is Anthropic's
 # overloaded status, which HTTPStatus does not name.
 _TRANSIENT_ERROR_STATUS: dict[str, int] = {
@@ -395,18 +399,25 @@ class AnthropicAdapter(APIAdapter):
         return blocks
 
     @staticmethod
-    def _add_cache_control_to_last_user_message(messages: list[dict[str, Any]]) -> None:
-        if not messages:
-            return
-        last_message = messages[-1]
-        if last_message.get("role") != "user":
-            return
-        content = last_message.get("content")
-        if not isinstance(content, list) or not content:
-            return
-        last_block = content[-1]
-        if last_block.get("type") in {"text", "image", "tool_result"}:
-            last_block["cache_control"] = {"type": "ephemeral"}
+    def _add_cache_control_to_recent_boundaries(messages: list[dict[str, Any]]) -> None:
+        """Spend the breakpoints Anthropic allows beyond the system block.
+
+        The last message alone leaves the cache nothing to read when a turn
+        appends a lot at once, which every tool result does: the previous write
+        then sits further back than one boundary. Marking the last few messages
+        keeps a written breakpoint close to where the next request ends.
+        """
+        remaining = _CACHE_BREAKPOINTS - 1  # the system block holds one
+        for message in reversed(messages):
+            if remaining <= 0:
+                return
+            content = message.get("content")
+            if not isinstance(content, list) or not content:
+                continue
+            last_block = content[-1]
+            if last_block.get("type") in {"text", "image", "tool_result"}:
+                last_block["cache_control"] = {"type": "ephemeral"}
+                remaining -= 1
 
     def _apply_thinking_config(
         self,
@@ -469,7 +480,7 @@ class AnthropicAdapter(APIAdapter):
         if stream:
             payload["stream"] = True
 
-        self._add_cache_control_to_last_user_message(messages)
+        self._add_cache_control_to_recent_boundaries(messages)
 
         return payload
 
