@@ -18,6 +18,7 @@ mod compaction_and_reconfiguration;
 mod filesystem;
 mod history_and_rejections;
 mod lifecycle_hooks;
+mod prefix_diff;
 mod prefix_stability;
 mod programmatic_tools;
 mod repeated_program_failures;
