@@ -22,6 +22,7 @@ mod prefix_diff;
 mod prefix_stability;
 mod programmatic_tools;
 mod repeated_program_failures;
+mod session_tools;
 mod skills;
 mod subagents;
 mod tools_and_hooks;
