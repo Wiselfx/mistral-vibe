@@ -1,0 +1,47 @@
+name: Build fork wheel (temp)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build wheel (linux-arm64)
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          ref: e256c449a067ed54365d9d1d8abf559945c37af0
+      - uses: astral-sh/setup-uv@fac544c07dec837d0ccb6301d7b5580bf5edae39 # v8.2.0
+        with:
+          version: "latest"
+          enable-cache: true
+          cache-dependency-glob: "uv.lock"
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: "3.12"
+      - id: rust
+        shell: bash
+        run: echo "channel=$(sed -n 's/^channel *= *"\([^\"]*\)".*/\1/p' rust-toolchain.toml)" >> "$GITHUB_OUTPUT"
+      - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
+        with:
+          toolchain: ${{ steps.rust.outputs.channel }}
+          components: rustfmt, clippy
+      - name: Build wheel
+        shell: bash
+        run: uv build --wheel --out-dir dist
+      - name: Smoke test vibe
+        shell: bash
+        run: |
+          uv venv .smoke
+          uv pip install --python .smoke dist/*.whl
+          .smoke/bin/vibe --version
+          .smoke/bin/python scripts/ci/validate-combined-wheel.py
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: mistral-vibe-wheel-e256c449a067
+          path: dist/*.whl
+          retention-days: 7
