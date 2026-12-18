@@ -215,6 +215,81 @@ class SessionLoggingConfig(BaseModel):
         return str(Path(v).expanduser().resolve())
 
 
+class SandboxFilesystemAccess(StrEnum):
+    READ = "read"
+    READ_WRITE = "read-write"
+    BLOCKED = "blocked"
+
+
+class SandboxNetworkAccess(StrEnum):
+    ALLOWED = "allowed"
+    BLOCKED = "blocked"
+
+
+_WILDCARD_CHARS = frozenset("*?[")
+_PATH_SEPARATORS = re.compile(r"[/\\]")
+
+
+def is_sandbox_pattern(rule: str) -> bool:
+    return not _WILDCARD_CHARS.isdisjoint(rule)
+
+
+class SandboxFilesystemConfig(BaseModel):
+    model_config = _GROUP_CONFIG
+
+    default: SandboxFilesystemAccess = SandboxFilesystemAccess.READ
+    rules: dict[str, SandboxFilesystemAccess] = Field(default_factory=dict)
+
+    @field_validator("rules", mode="after")
+    @classmethod
+    def wildcards_only_block(
+        cls, rules: dict[str, SandboxFilesystemAccess]
+    ) -> dict[str, SandboxFilesystemAccess]:
+        for pattern, access in rules.items():
+            if access is SandboxFilesystemAccess.BLOCKED:
+                continue
+            if not is_sandbox_pattern(pattern):
+                continue
+            raise ValueError(
+                f'[sandbox.filesystem] rule "{pattern}" = "{access}": a wildcard'
+                ' pattern can only be "blocked". Use a plain path to allow access.'
+            )
+        return rules
+
+    @field_validator("rules", mode="after")
+    @classmethod
+    def no_parent_segments(
+        cls, rules: dict[str, SandboxFilesystemAccess]
+    ) -> dict[str, SandboxFilesystemAccess]:
+        for rule in rules:
+            if ".." not in _PATH_SEPARATORS.split(rule):
+                continue
+            raise ValueError(
+                f'[sandbox.filesystem] rule "{rule}": ".." is not allowed in a path'
+                " or pattern. Write the path without it."
+            )
+        return rules
+
+
+class SandboxNetworkConfig(BaseModel):
+    model_config = _GROUP_CONFIG
+
+    default: SandboxNetworkAccess = SandboxNetworkAccess.BLOCKED
+    allow: list[str] = Field(default_factory=list)
+    deny: list[str] = Field(default_factory=list)
+    allow_localhost: bool = True
+
+
+class SandboxConfig(BaseModel):
+    model_config = _GROUP_CONFIG
+
+    enabled: bool = False
+    auto_allow: bool = True
+    allow_unsandboxed: bool = True
+    filesystem: SandboxFilesystemConfig = Field(default_factory=SandboxFilesystemConfig)
+    network: SandboxNetworkConfig = Field(default_factory=SandboxNetworkConfig)
+
+
 # Mistral's internal AI gateway, an OpenAI-compatible proxy whose vision models
 # take images in a tool message.
 _TOOL_RESULT_IMAGE_HOSTS = frozenset({"internal-ai-gateway.mistralai.com"})
@@ -402,7 +477,9 @@ def normalize_mcp_server_name(value: str | None) -> str:
 class _MCPBase(BaseModel):
     name: str = Field(description="Short alias used to prefix tool names")
     prompt: str | None = Field(
-        default=None, description="Optional usage hint appended to tool descriptions"
+        default=None,
+        description="Optional description of what the server is for. Tool search "
+        "matches it and shows it once one of the server's tools is found.",
     )
     startup_timeout_sec: float = Field(
         default=10.0,
@@ -806,6 +883,10 @@ class ModelConfig(BaseModel):
     # None when the window is unknown: the session then uses the window it
     # knows for the model, or a default one with a warning.
     max_context_length: int | None = Field(default=None, ge=1)
+    # The most images one request may hold. None leaves it to the model card, the
+    # known-model table or the provider's default; a value wins over all of them.
+    # At most the largest count the Harness's Core reads (a u32).
+    max_images: int | None = Field(default=None, ge=1, le=2**32 - 1)
     # Token count before automatic compaction. None takes the global setting,
     # or else the default for the model's window.
     auto_compact_threshold: int | None = Field(default=None, gt=0)

@@ -27,6 +27,7 @@ pub(crate) fn cancel_capture(app: &mut App, keep_selection: bool) {
                     | MouseTarget::ProxySetup
                     | MouseTarget::ThemePicker
                     | MouseTarget::ModelPicker
+                    | MouseTarget::OrgPicker
                     | MouseTarget::ThinkingPicker
                     | MouseTarget::ModePicker
                     | MouseTarget::LogLevelPicker
@@ -44,9 +45,13 @@ pub(crate) fn cancel_capture(app: &mut App, keep_selection: bool) {
                     | MouseTarget::Skills
                     | MouseTarget::SkillsBody
                     | MouseTarget::LoopsDetails
+                    | MouseTarget::ConfigDetails
                     | MouseTarget::LoopsForm
+                    | MouseTarget::Scratchpad
+                    | MouseTarget::ScratchpadNote
                     | MouseTarget::McpOAuth
                     | MouseTarget::ConnectorAuth
+                    | MouseTarget::OidcRecovery
                     | MouseTarget::OidcMigration
                     | MouseTarget::Onboarding
                     | MouseTarget::OnboardingThemeList

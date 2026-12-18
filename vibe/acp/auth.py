@@ -205,6 +205,10 @@ def _uses_mistral_platform_oidc(provider: ProviderConfig) -> bool:
     ) == DEFAULT_MISTRAL_API_ENV_KEY
 
 
+def _remove_api_key_for_sign_out(provider: ProviderConfig) -> None:
+    remove_api_key(provider, ignore_keyring_errors_on_skip_flag=True)
+
+
 class AcpAuthController:
     def __init__(  # noqa: PLR0913 - one collaborator per concern, all keyword-only
         self,
@@ -213,7 +217,7 @@ class AcpAuthController:
         oidc_setup: OidcSetupPort,
         service_factory: BrowserSignInServiceFactory | None = None,
         api_key_persister: ApiKeyPersister = persist_api_key,
-        api_key_remover: ApiKeyRemover = remove_api_key,
+        api_key_remover: ApiKeyRemover = _remove_api_key_for_sign_out,
         credentials_persister: CredentialsPersister = _default_credentials_persister,
         tenant_domain_resolver: TenantDomainResolver = resolve_tenant_domains,
         auth_mechanism_loader: AuthMechanismLoader = effective_cli_auth_mechanism,
@@ -576,6 +580,8 @@ class AcpAuthController:
                 meta["verificationUri"] = poll.verification_uri
             if poll.verification_uri_complete:
                 meta["verificationUriComplete"] = poll.verification_uri_complete
+        if poll.fallback_reason is not None:
+            meta["fallbackReason"] = poll.fallback_reason
         return AuthenticateResponse(field_meta={"browser-auth-delegated": meta})
 
     async def _complete_delegated_oidc(

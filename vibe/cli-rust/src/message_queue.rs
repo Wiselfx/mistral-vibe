@@ -1,10 +1,10 @@
 //! The app-server prompt queue: accepted prompts, their edits and removals.
 
+mod busy;
 mod edit;
 mod edit_hold;
 mod events;
 mod images;
-mod interrupt;
 mod prompt;
 mod replacement;
 mod requests;
@@ -13,15 +13,15 @@ mod snapshot;
 mod state;
 mod steering;
 
+pub use busy::{cancel_unstarted, drop_unqueued_cancel, follow, runs_next, take_cancel, Cancel};
 pub use edit::{replace_selected, save_edit};
 pub use edit_hold::abandon as abandon_edit_hold;
 pub use events::{apply_event, QueueEvent, ReplacementOutcome};
 pub use images::merge_edit_images;
-pub use interrupt::{interrupt_on_start, interrupt_pending, take_interrupt_on_start};
 pub use prompt::Prompt;
 pub use requests::{
-    enqueue_prompt, flush_pending, has_removable, pop_last, remove_selected, requeue, resume,
-    take_held,
+    append_held, enqueue_prompt, flush_pending, has_removable, pop_last, remove_selected, requeue,
+    resume, take_held,
 };
 pub use selection::{
     confirm_consumed_edit, edit_selected, end_edit, enter, exit, finish_consumed_edit,
@@ -35,16 +35,6 @@ pub use steering::{
 };
 
 use crate::app::App;
-use crate::clock::UiInstant;
-
-/// A `/compact` typed while busy, which holds the prompts typed after it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum CompactBarrier {
-    /// Waits for the turn and the prompts queued before it; holds the typed command.
-    Queued(String),
-    /// Its compaction started and has not answered yet.
-    Running,
-}
 
 /// A prompt the server accepted and has not promoted to a turn yet.
 pub struct QueueItem {
@@ -53,8 +43,7 @@ pub struct QueueItem {
     /// Transcript entry id of the queued message; the UI's stable identity for
     /// this prompt.
     pub message_id: String,
-    /// User-entry id owned by the single merged server queue item. Later
-    /// busy-time prompts keep their own UI id but share this server id.
+    /// User-entry id of the server queue item carrying this prompt.
     pub server_message_id: String,
     /// Its text, images and plugins, marked on every send.
     pub prompt: Prompt,
@@ -64,10 +53,12 @@ pub struct QueueItem {
     pub sent: bool,
     /// Whether any revision was sent or is being sent under this message id.
     pub ever_sent: bool,
-    /// Desired group revision containing this prompt.
+    /// Desired revision of this prompt's server item.
     pub revision: u64,
-    /// Whether one replace request for this group is in flight.
+    /// Whether a replace request for this prompt's server item is in flight.
     pub replacing: bool,
+    /// Typed after a queued `/compact`: it waits for that compaction to end.
+    pub behind_compact: bool,
 }
 
 /// A prompt typed while a queue mutation was in flight, sent once it settles.
@@ -97,16 +88,16 @@ pub struct QueueController {
     pub items: Vec<QueueItem>,
     /// Queue item currently being atomically transferred into the active turn.
     pub(crate) steering: Option<String>,
-    /// Retry the requested steer after the latest queue contents are accepted.
-    pub(crate) steer_after_replace: bool,
+    /// A steer waiting for this prompt's replace, by server id, and the turn it targets.
+    pub(crate) steer_after_replace: Option<(String, String)>,
     /// One prompt submitted while a queue mutation is in flight, and whether the queue was held then.
     pub(crate) deferred_prompt: Option<DeferredPrompt>,
     /// Whether the server holds the queue until the user resumes it.
     pub paused: bool,
-    /// A `/compact` typed while busy, until its compaction ends; later prompts wait for it.
-    pub compact: Option<CompactBarrier>,
-    /// When the user interrupted a turn the server had not started yet.
-    pub interrupt_on_start: Option<UiInstant>,
+    /// Work the user interrupted before the server started it.
+    pub cancelled: Option<Cancel>,
+    /// Queue item the server took off the queue to start, until its `turn/started`.
+    pub(crate) promoting: Option<String>,
     /// Highlighted prompt in queue mode, by message id, or `None` when closed.
     pub selected: Option<String>,
     /// Whether Enter loaded the highlighted prompt into the input for editing.
@@ -121,9 +112,13 @@ pub struct QueueController {
     pub draft_snapshot: Option<crate::edit_history::Snapshot>,
     /// Queue ids whose turn started before their enqueue answer landed.
     started: Vec<String>,
-    /// Server ids of consumed queue items: new prompts never merge into them.
+    /// Server ids of promoted queue items: a replace landing after promotion copies the edit instead.
     consumed: Vec<String>,
-    /// Monotonic desired-state revision for merged queue items.
+    /// Message ids removed while their enqueue was in flight: never restored, and removed once accepted; dropped when rejected.
+    removed_unanswered: Vec<String>,
+    /// Removed prompts the server accepted, until a queue update no longer lists them.
+    removed_accepted: Vec<String>,
+    /// Monotonic desired-state revision for server queue items.
     next_revision: u64,
 }
 
@@ -142,15 +137,6 @@ impl QueueController {
     /// Whether the queue header offers the paused-queue shortcuts: queue mode rebinds Enter and Up.
     pub fn header_shortcuts(&self) -> bool {
         self.paused && self.selected.is_none()
-    }
-
-    pub(crate) fn promotion_pending(&self, queue_item_id: &str) -> bool {
-        (self.started.iter().any(|id| id == queue_item_id)
-            && self.items.iter().any(|item| item.queue_item_id.is_none()))
-            || self.items.iter().any(|item| {
-                item.queue_item_id.as_deref() == Some(queue_item_id)
-                    && self.is_consumed(&item.server_message_id)
-            })
     }
 
     pub fn position(&self, message_id: &str) -> Option<usize> {
@@ -172,7 +158,7 @@ impl QueueController {
         remember_id(&mut self.started, queue_item_id);
     }
 
-    /// Mark the whole server item consumed so later prompts cannot merge into it.
+    /// Mark a server item promoted, so a replace that lands later copies the edit instead.
     pub(super) fn remember_consumed(&mut self, server_message_id: String) {
         remember_id(&mut self.consumed, server_message_id);
     }
@@ -186,8 +172,10 @@ impl QueueController {
         self.items.clear();
         self.started.clear();
         self.consumed.clear();
+        self.removed_unanswered.clear();
+        self.removed_accepted.clear();
         self.steering = None;
-        self.steer_after_replace = false;
+        self.steer_after_replace = None;
         self.deferred_prompt = None;
         self.selected = None;
         self.editing = false;
@@ -196,9 +184,42 @@ impl QueueController {
         self.draft.clear();
         self.draft_snapshot = None;
         self.paused = false;
-        self.compact = None;
-        self.interrupt_on_start = None;
+        self.cancelled = None;
+        self.promoting = None;
     }
+}
+
+/// A turn started: a promotion it does not settle was a removal.
+pub fn settle_promotion(app: &mut App, queue_item_id: Option<&str>) {
+    if let Some(id) = app.queue.promoting.take() {
+        if queue_item_id != Some(id.as_str()) {
+            drop_group(app, &id);
+        }
+    }
+}
+
+/// Whether `queue_item_id` names a prompt this client queued: a turn naming another one ran outside the queue.
+pub fn holds(app: &App, queue_item_id: &str) -> bool {
+    app.queue.promoting.as_deref() == Some(queue_item_id)
+        || (app.queue.items.iter()).any(|item| item.queue_item_id.as_deref() == Some(queue_item_id))
+}
+
+/// The promoted item ended without a `turn/started`, such as a turn that failed first: it settles like a start.
+pub fn turn_completed(
+    app: &mut App,
+    client: &std::sync::Arc<crate::server::Client>,
+    queue_item_id: Option<&str>,
+) {
+    let Some(id) = queue_item_id else {
+        return;
+    };
+    if app.queue.promoting.as_deref() != Some(id) {
+        return;
+    }
+    if matches!(&app.queue.cancelled, Some(Cancel::Prompt(cancelled)) if cancelled == id) {
+        busy::give_up_cancel(app);
+    }
+    turn_started(app, client, id);
 }
 
 /// A queued prompt was promoted.
@@ -207,6 +228,9 @@ pub fn turn_started(
     client: &std::sync::Arc<crate::server::Client>,
     queue_item_id: &str,
 ) -> bool {
+    if app.queue.promoting.as_deref() == Some(queue_item_id) {
+        app.queue.promoting = None;
+    }
     let was_steering = steering::turn_started(app, queue_item_id);
     let was_blocking_hold = edit_hold::is_blocking(app);
     let Some(server_message_id) = app
@@ -268,4 +292,20 @@ pub(crate) fn drop_item(app: &mut App, index: usize) -> QueueItem {
         }
     }
     item
+}
+
+/// Drop a server item that left the queue without running, with its rows.
+pub(crate) fn drop_group(app: &mut App, queue_item_id: &str) {
+    if matches!(&app.queue.cancelled, Some(Cancel::Prompt(id)) if id == queue_item_id) {
+        busy::give_up_cancel(app);
+    }
+    while let Some(index) = app
+        .queue
+        .items
+        .iter()
+        .position(|item| item.queue_item_id.as_deref() == Some(queue_item_id))
+    {
+        let item = drop_item(app, index);
+        app.view.transcript.remove(&item.message_id);
+    }
 }

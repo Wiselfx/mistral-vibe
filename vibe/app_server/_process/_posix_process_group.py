@@ -25,7 +25,7 @@ recycled PID for an unreaped zombie.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import suppress
 from functools import partial
 import os
@@ -486,29 +486,20 @@ class PosixProcessGroup:
         return self.close()
 
 
-async def _abort_unwatched_posix_process(
-    process: subprocess.Popen[bytes], *, signal_group: bool = True
-) -> None:
+async def _abort_unwatched_posix_process(process: subprocess.Popen[bytes]) -> None:
     """Terminate and non-blockingly reap a POSIX leader when watcher setup fails."""
     reap_cancelled = False
-    try:
-        if signal_group:
-            if sys.platform != "win32":
-                _killpg(process.pid, signal.SIGKILL)
-            deadline = time.monotonic() + _KILL_GRACE_SECONDS
-            while process.poll() is None:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    break
-                try:
-                    await asyncio.sleep(min(_POLL_INTERVAL_SECONDS, remaining))
-                except asyncio.CancelledError:
-                    reap_cancelled = True
-    finally:
-        for stream in (process.stdin, process.stdout, process.stderr):
-            if stream is not None:
-                with suppress(OSError):
-                    stream.close()
+    if sys.platform != "win32":
+        _killpg(process.pid, signal.SIGKILL)
+    deadline = time.monotonic() + _KILL_GRACE_SECONDS
+    while process.poll() is None:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        try:
+            await asyncio.sleep(min(_POLL_INTERVAL_SECONDS, remaining))
+        except asyncio.CancelledError:
+            reap_cancelled = True
     if reap_cancelled:
         raise asyncio.CancelledError
 
@@ -517,14 +508,25 @@ async def spawn_posix_process_group(
     command: str | Sequence[str],
     *,
     cwd: Path | str | None = None,
+    env: Mapping[str, str] | None = None,
     stdin: int | IO[bytes] | None = subprocess.DEVNULL,
     stdout: int | IO[bytes] | None = None,
     stderr: int | IO[bytes] | None = None,
     loop: asyncio.AbstractEventLoop | None = None,
 ) -> PosixProcessGroup:
-    """Spawn a POSIX subprocess in its own process group with non-reaping exit watch."""
+    """Spawn a POSIX subprocess in its own process group with non-reaping exit watch.
+
+    To capture or redirect child I/O, pass your own file descriptors or binary streams.
+    You stay responsible for closing them. You can also inherit the parent's streams
+    with None, connect them to /dev/null with subprocess.DEVNULL, or merge stderr into
+    stdout with subprocess.STDOUT. Passing subprocess.PIPE raises ValueError before
+    spawning because PosixProcessGroup does not expose stream handles, so you could not
+    read, write, or close those pipes.
+    """
     if sys.platform == "win32":
         raise OSError(_POSIX_ONLY_ERROR)
+    if any(stream == subprocess.PIPE for stream in (stdin, stdout, stderr)):
+        raise ValueError("spawn_posix_process_group does not support subprocess.PIPE")
     active_loop = loop or asyncio.get_running_loop()
     popen_future = active_loop.run_in_executor(
         None,
@@ -533,6 +535,7 @@ async def spawn_posix_process_group(
             command,
             shell=isinstance(command, str),
             cwd=cwd,
+            env=None if env is None else dict(env),
             stdin=stdin,
             stdout=stdout,
             stderr=stderr,
@@ -553,7 +556,7 @@ async def spawn_posix_process_group(
                 raise asyncio.CancelledError from None
             raise
     if cancelled:
-        await _abort_unwatched_posix_process(process, signal_group=True)
+        await _abort_unwatched_posix_process(process)
         raise asyncio.CancelledError
     managed: PosixProcessGroup | None = None
     try:
@@ -561,9 +564,8 @@ async def spawn_posix_process_group(
         managed._attach_or_cleanup()
         return managed
     except BaseException:
-        await _abort_unwatched_posix_process(
-            process, signal_group=not (managed is not None and managed._ownership_lost)
-        )
+        if managed is None or not managed._ownership_lost:
+            await _abort_unwatched_posix_process(process)
         raise
 
 

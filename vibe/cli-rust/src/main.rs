@@ -29,7 +29,7 @@ fn main() -> std::process::ExitCode {
         match run(invocation_cwd, invocation, resume_token).await {
             Ok(code) => code,
             Err(error) => {
-                session_exit::print_error(&error.to_string());
+                session_exit::print_error(&format!("{error:#}"));
                 // Flush on every exit path, after the error itself is reported.
                 observability::sentry::flush();
                 std::process::ExitCode::from(1)
@@ -219,8 +219,15 @@ async fn run(
     }
 
     // No local config read exists here, so the `crashReportsEnabled` gate is
-    // unknowable before Ready: `SENTRY_DSN` is the operator's opt-in that
-    // covers the spawn/handshake window. Ready reconfigures per config.
+    // unknowable before Ready: the spawn/handshake window holds its reports on
+    // disk until Ready sends or deletes them.
+    observability::held_reports::set_launch_agent(
+        if cli.continue_session || cli.resume.is_some() {
+            observability::held_reports::LaunchAgent::Resumed
+        } else {
+            observability::held_reports::LaunchAgent::Selected(cli.agent.clone())
+        },
+    );
     observability::sentry::init_pre_ready(
         false,
         [("entrypoint".to_owned(), "vibe-rs".to_owned())].into(),
@@ -627,9 +634,9 @@ async fn run(
         // Only fatal ERROR crosses the Sentry bridge, so WARN keeps the fault in the
         // log without reporting a terminal that simply went away.
         if observability::sentry::is_environmental(error) {
-            tracing::warn!(vibe_boundary = "event_loop", "{error}");
+            tracing::warn!(vibe_boundary = "event_loop", "{error:#}");
         } else {
-            tracing::error!(vibe_boundary = "event_loop", fatal = true, "{error}");
+            tracing::error!(vibe_boundary = "event_loop", fatal = true, "{error:#}");
         }
     }
     // A fatal error takes the red `Error:` path in `main` with exit code 1;

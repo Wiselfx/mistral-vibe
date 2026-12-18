@@ -21,6 +21,7 @@ fn busy_app(status: Status) -> App {
         ever_sent: true,
         revision: 0,
         replacing: false,
+        behind_compact: false,
     }];
     app.view.transcript.add(&json!({
         "entry": {
@@ -41,7 +42,8 @@ fn a_command_waiting_for_the_turn_takes_esc_and_offers_tab() {
     let mut app = busy_app(Status::Generating {
         since: crate::clock::now(),
     });
-    app.pending_command = Some("/config".into());
+    app.waiting
+        .push_back(crate::commands::waiting::Waiting::Command("/config".into()));
     assert!(
         running(&app).is_empty(),
         "Esc cancels the command and Ctrl+C the queued prompt"
@@ -280,4 +282,27 @@ fn the_elapsed_time_stays_when_no_hint_applies() {
         text("12s ", &[("Esc", "interrupt")]),
         "(12s Esc to interrupt)"
     );
+}
+
+#[test]
+fn a_child_view_offers_ctrl_c_alone_while_the_viewed_subagent_can_be_stopped() {
+    let mut app = App::default();
+    app.subagents
+        .replace_child_session(crate::server::PublicChildSession {
+            id: "child".into(),
+            status: crate::server::SessionStatus::Running,
+            active_turn_id: Some("turn".into()),
+            ..Default::default()
+        });
+    crate::subagents::refresh(&mut app);
+    crate::subagents::show_subagent_chat(&mut app, "child");
+    assert_eq!(
+        running(&app),
+        [("Ctrl+C", "interrupt")],
+        "Esc only goes back"
+    );
+
+    let asked = ("child".to_owned(), "turn".to_owned());
+    app.subagents.stop_requested.insert(asked);
+    assert!(running(&app).is_empty(), "the stop is already sent");
 }

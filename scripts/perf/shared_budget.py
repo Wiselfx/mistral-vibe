@@ -39,6 +39,7 @@ HEADROOM = {
     "post_close_read_store_bytes": (1.0, 0),
     "steady_bytes_per_session": (0.0, 1 << 20),
     "post_close_chunk_body_bytes": (1.0, 0),
+    "resident_sessions_after_release": (1.0, 0),
 }
 FLOORS = {"post_close_live_children": 2}
 WORK_BYTES_SUFFIXES = ("_store_read_mib", "_store_written_mib")
@@ -73,9 +74,12 @@ SPEC_KEYS = (
     "idle_s",
     "idle_unload_s",
     "relief",
+    "resident_sessions",
+    "resident_cap",
 )
-# CPU, loop lag and GIL wait vary with the machine: nothing to ceil.
-UNBUDGETED = ("subagent_busy",)
+# CPU, loop lag and GIL wait vary with the machine: nothing to ceil. subagent_cycles has no
+# budget rows: --check reports the combos its own pass rule failed (README, "subagent_cycles").
+UNBUDGETED = ("subagent_busy", "subagent_cycles")
 # Budgeted on the local runtime, whose table must exist; the other runtimes have none.
 BUDGETED_LOCAL_ONLY = ("subagent_memory",)
 # Metrics that only some scenarios guard; the others are not budgeted for them.
@@ -120,6 +124,16 @@ HEADER = """\
 # 0.2 s); no limit was raised (README, "A steady measurement").
 # `t12_reopen_store_read_mib` was raised once more for the input read-back of a window that
 # starts inside a Turn (#97535): dashboard-prs build 457493 measured 61.2; limit at that plus 1 %.
+# Target Sessions save a large tool result to a file (large-output handling turned on for the target
+# runtime). In the one `turn` phase (a turn with big tool outputs) the 12-turn session is saved 54 times,
+# not 50 (one more Core action per result, and its file's fsync). The 96-turn session sits just under the
+# 800,000-token compaction threshold (about 750,000 tokens of context): the three outputs, inline,
+# pushed it over, so the turn compacted it (15 more model calls, 83 saves, the Core checkpoint
+# `session.json` cut from 12.8 MiB to 0.4 MiB); as receipts they do not, so it saves 54 times and the
+# reopen rewrites the 12.8 MiB checkpoint three times (49 MiB, not 25.6). Measured in build 504036 and
+# its retry (identical counts) and in a local A/B of the one policy switch. `t12_turn_fsyncs`,
+# `_store_writes`, `_store_written_mib` and `t96_reopen_store_written_mib` are raised to those counts
+# plus the row's headroom; the `t96_turn` work rows are lowered with `shared_budget lower`.
 # `[target/subagents] peak_open_fds` was raised for the released-session collector (VIBE-6483):
 # its full collection after sessions close costs two file descriptors at the subagents peak,
 # measured 30.
@@ -131,6 +145,34 @@ HEADER = """\
 # was touched, not the rise over the phase's start) and were metered again: 3 lane reports of one
 # head (build 477979, 9 repeats), worst median of 3 plus headroom. The attach rows, the quiet-phase
 # peaks and the held, CPU and work rows are as before.
+# With the held levels read after a full collection (memory meter 3): dashboard-prs builds 494600,
+# 495246 and 495457 (9 repeats, one measured code), worst median of 3 plus headroom, lowered only
+# where 85 main lane reports (14-16 Dec) would not fail the new limit either (for the 96-turn turn
+# and idle rows, with the 62.5 MiB the collection freed taken off each repeat of their higher
+# group): the 96-turn held rows after turn, idle, close, reopen and reopen_close, and the attach
+# and turn peaks. The 12-turn attach, reopen and reopen_close held rows and the 96-turn attach held
+# row keep their limits (on main, 32, 4, 3 and 1 of the 85 reports would fail the limit the 9
+# repeats give); a collection before a reading lowers it, and the level before the session, read
+# after one too, sits 1.1 to 1.6 MiB under main's (284.2 to 284.7 MiB, median 285.8), which
+# raises a held or peak reading by that much at most. Main's worst report stays at least 7.3 MiB
+# under each lowered limit (attach peaks 59.3 and 158.7 against 67 and 166, turn peak 436.5
+# against 471, held 222.5 and 222.9 against 241 to 242 and 235) and each kept held limit has
+# more room. The two attach held rows sit above their peak rows (67 and 166) and so fail nothing
+# today: the peak rows guard attach until main reports of this meter can lower them. The 12-turn
+# reopen peak keeps 75, the 96-turn one 272.
+# `[target/empty] peak_open_fds` was raised for the background worker's stderr pipe (VIBE-7476):
+# one file descriptor while a worker runs, measured 23 on dashboard-prs build 500179.
+# Lowered with Harness 0.1.49 (#105665: shared HTTP pool, MCP loaded lazily) and HAR-1784 (#105360):
+# `shared_budget lower` over three builds of one head (dashboard-prs 499417, 499781, 501368; 9
+# target_memory repeats). Down: target `total_http_clients` (empty 1, history 0 and subagents 1,
+# as measured in every report), subagents `peak_open_fds`, the 12-turn reopen `json_dump_kib`
+# row and the 96-turn attach `json_dump_kib` row. Kept: the 12-turn and 96-turn attach and
+# reopen `store_read_mib` rows and the 12-turn attach and 96-turn reopen `json_dump_kib` rows
+# (the builds differ by up to 25 %, more than their headroom; the 12-turn reopen read 41 MiB on
+# dashboard-prs 505795, over the 39.1 that `lower` gave), the
+# 12-turn close, reopen and reopen_close held rows (single repeats reach 105 MiB when no
+# collection has run yet), and the attach held rows (above). The six rows `lower` would add for
+# the target `resident` scenario are left out.
 """
 
 
@@ -164,6 +206,22 @@ def load(path: Path = BUDGETS) -> dict[str, Any]:
     return tomllib.loads(path.read_text())
 
 
+def _cycles_rule_problems(where: str, scenario: dict[str, Any]) -> list[str]:
+    """The combos that fail subagent_cycles' pass rule, computed by the scenario itself."""
+    problems = []
+    for name, combo in scenario.get("combos", {}).items():
+        verdict, why = (combo.get("checks") or {}).get("rule") or ("n/a", "")
+        if verdict == "fail":
+            problems.append(f"{where} {name}: pass rule failed: {why}")
+    return problems
+
+
+def _memory_meter() -> int:
+    from scripts.perf import memory_probe
+
+    return memory_probe.MEMORY_METER
+
+
 def check(report: dict[str, Any], budgets: dict[str, Any]) -> list[str]:
     runtime = report.get("runtime", "local")
     tables = budgets.get("runtimes", {}).get(runtime, {})
@@ -174,6 +232,9 @@ def check(report: dict[str, Any], budgets: dict[str, Any]) -> list[str]:
         if scenario.get("status") != "ok":
             continue
         where = f"[{runtime}/{name}]"
+        if name == "subagent_cycles":
+            problems += _cycles_rule_problems(where, scenario)
+            continue
         if name in UNBUDGETED:
             continue
         if name not in tables:
@@ -183,8 +244,14 @@ def check(report: dict[str, Any], budgets: dict[str, Any]) -> list[str]:
         summary = scenario["summary"]
         if name == "target_memory" and scenario.get("repeats", 0) < MIN_MEMORY_REPEATS:
             problems.append(
-                f"{where}: the limits are for the median of {MIN_MEMORY_REPEATS} repeats, "
+                f"{where}: the limits are for {MIN_MEMORY_REPEATS} repeats, "
                 f"the report ran {scenario.get('repeats')} (--tm-repeats {MIN_MEMORY_REPEATS})"
+            )
+            continue
+        if name == "target_memory" and scenario.get("memory_meter") != _memory_meter():
+            problems.append(
+                f"{where}: the limits are for memory meter {_memory_meter()}, "
+                f"the report was made with {scenario.get('memory_meter')}"
             )
             continue
         spec = {k: v for k, v in tables[name].items() if k in SPEC_KEYS}
@@ -258,9 +325,9 @@ def _made_with_current_server(scenario: dict[str, Any]) -> bool:
 def _made_for(metric: str, scenario: dict[str, Any]) -> bool:
     """Whether ``scenario`` was measured the way the guard now measures ``metric``.
 
-    The memory and CPU rows depend on how the server is run (``SERVER_ENV``), and the peak rows
-    on what a peak measures (``PEAK_METER``): a report made another way, or with nothing
-    recorded, would set a limit for something else.
+    The memory and CPU rows depend on how the server is run (``SERVER_ENV``), and the memory rows
+    on what a peak and a held level measure (``MEMORY_METER``): a report made another way, or with
+    nothing recorded, would set a limit for something else.
     """
     from scripts.perf import memory_probe, shared_target_memory
 
@@ -268,8 +335,8 @@ def _made_for(metric: str, scenario: dict[str, Any]) -> bool:
         return True
     if scenario.get("server_env") != shared_target_memory.SERVER_ENV:
         return False
-    return not metric.endswith("_peak_mib") or (
-        scenario.get("peak_meter") == memory_probe.PEAK_METER
+    return not _is_memory_row(metric) or (
+        scenario.get("memory_meter") == memory_probe.MEMORY_METER
     )
 
 
@@ -283,7 +350,7 @@ def _pooled_server_rows(
         s for s in scenarios if s.get("server_env") == shared_target_memory.SERVER_ENV
     ]
     with_meter = [
-        s for s in with_server if s.get("peak_meter") == memory_probe.PEAK_METER
+        s for s in with_server if s.get("memory_meter") == memory_probe.MEMORY_METER
     ]
     if notes is not None:
         if len(with_server) < len(scenarios):
@@ -293,19 +360,17 @@ def _pooled_server_rows(
             )
         if len(with_meter) < len(with_server):
             notes.append(
-                f"peak rows: {len(with_server) - len(with_meter)} report(s) skipped, they were not "
-                f"made with peak meter {memory_probe.PEAK_METER}"
+                f"memory rows: {len(with_server) - len(with_meter)} report(s) skipped, they were "
+                f"not made with memory meter {memory_probe.MEMORY_METER}"
             )
     rows: dict[str, float] = {}
-    for pool, peaks in ((with_server, False), (with_meter, True)):
+    for pool, memory in ((with_server, False), (with_meter, True)):
         if not pool:
             continue
         for metric, value in shared_target_memory.calibration(
             _pool_repeats(pool)
         ).items():
-            if _depends_on_server_setting(metric) and (
-                metric.endswith("_peak_mib") == peaks
-            ):
+            if _depends_on_server_setting(metric) and _is_memory_row(metric) == memory:
                 rows[metric] = value
     return rows
 
@@ -331,7 +396,7 @@ def _pooled_target_memory(
 ) -> dict[str, float]:
     """The figures of the repeats of several reports of ``target_memory``, as one report's.
 
-    The repeats are pooled before ``calibration`` takes the worst median of 3, so three lane
+    The repeats are pooled before ``calibration`` takes the worst figure of 3, so three lane
     reports give the limits of one report of 9 repeats, whichever report each repeat fell in.
     Two reports with the same repeats count once. ``notes`` gets one line for each kind of row the
     pool could not set.
@@ -362,7 +427,7 @@ def updated(
 ) -> dict[str, Any]:
     """Ceilings from the worst value of each metric over ``reports`` plus its headroom.
 
-    For ``target_memory`` the value of a report is the worst median of 3 repeats over all the
+    For ``target_memory`` the value of a report is the worst figure of 3 repeats over all the
     repeats it holds (``shared_target_memory.calibration``): a report of 9 repeats gives limits
     that a lane run of 3 stays under. The repeats of the reports are pooled first.
 
@@ -387,7 +452,7 @@ def updated(
             ):
                 raise ValueError(
                     f"[{report['runtime']}/{name}] a report of {scenario.get('repeats')} "
-                    f"repeat(s) cannot set limits for the median of {MIN_MEMORY_REPEATS}"
+                    f"repeat(s) cannot set limits for {MIN_MEMORY_REPEATS} repeats"
                 )
             spec = {k: scenario[k] for k in SPEC_KEYS if k in scenario}
             if specs.setdefault((report["runtime"], name), spec) != spec:

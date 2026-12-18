@@ -43,6 +43,7 @@ enum ActiveCompletion {
 }
 
 pub fn input_changed(app: &mut App) {
+    crate::vim::exit_visual(app);
     app.completion.dirs.retry_failed();
     app.completion.dismissed = false;
     app.completion.selected = 0;
@@ -64,7 +65,8 @@ pub fn reset_for_recall(app: &mut App) {
 
 pub fn refresh(app: &mut App) {
     app.chat_input.sync_mentions();
-    if app.completion.dismissed {
+    // The /btw box takes plain questions: no command or file menu.
+    if app.completion.dismissed || app.side_question.typing || !crate::vim::allows_completion(app) {
         app.completion.entries.clear();
         return;
     }
@@ -292,10 +294,15 @@ fn boost(label: &str) -> i64 {
 /// Matching commands, best score first; ties keep the alphabetical entry order
 /// (a stable sort on the score).
 fn slash_entries(app: &App) -> Vec<CompletionEntry> {
-    // Complete on the word up to the caret, not the whole word.
+    // Complete on the text up to the caret, or the whole text at the very start.
     let input = &app.chat_input.input;
     let end = crate::chat_input::clamp_offset(input, app.chat_input.cursor);
-    let query = input[..end].to_lowercase();
+    let query = if end == 0 {
+        input.as_str()
+    } else {
+        &input[..end]
+    }
+    .to_lowercase();
     let entries = commands::entries(&app.completion.skills, |feature| feature.is_on(app));
     let mut scored: Vec<(i64, CompletionEntry)> = entries
         .into_iter()

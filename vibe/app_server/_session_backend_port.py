@@ -731,6 +731,13 @@ def strongest_turn_status(statuses: Iterable[OwnTurnStatus]) -> OwnTurnStatus:
     return "none"
 
 
+def waits_for_user(facts: TurnFacts) -> bool:
+    """Whether the session's turn, or a subagent's, waits for an answer from
+    the user: an approval or a question.
+    """
+    return "waiting_for_user" in {facts.status, facts.subagent_status}
+
+
 def status_runs(status: PublicSessionStatus) -> bool:
     return own_turn_status(status) != "none"
 
@@ -878,6 +885,22 @@ class SessionBackendOidcMigration(Protocol):
     def console_base_url(self) -> str: ...
 
     async def check_oidc_migration_eligibility(self) -> OidcMigrationEligibility: ...
+
+
+@runtime_checkable
+class SessionBackendOidcTenantSwitch(Protocol):
+    """Optional in-session OIDC tenant switch reservation hook on the active session."""
+
+    def tenant_switch_reservation(
+        self, session_id: str
+    ) -> AbstractAsyncContextManager[None]: ...
+
+
+@runtime_checkable
+class SessionBackendExperimentsRefresh(Protocol):
+    """Optional mid-session GrowthBook re-evaluation on auth or tenant switches."""
+
+    def refresh_experiments_for_auth_change(self) -> None: ...
 
 
 class SessionBackendHost(Protocol):

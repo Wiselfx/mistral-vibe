@@ -11,6 +11,7 @@ use crate::app::{App, Severity};
 use crate::transcript::local;
 use crate::ui;
 use crate::server::format_rate;
+use crate::usage_app::Stat;
 use crate::utils::text::format_count_markdown;
 
 pub(super) const DATA_RETENTION_MESSAGE: &str = "## Your Data Helps Improve Mistral AI\n\nAt Mistral AI, we're committed to delivering the best possible experience. When you use Mistral models on our API, your interactions may be collected to improve our models, ensuring they stay cutting-edge, accurate, and helpful.\n\nManage your data settings [here](https://chat.mistral.ai/work?profile_dialog=privacy)";
@@ -74,40 +75,21 @@ pub(super) fn copy_last_agent_message(app: &mut App) {
 }
 
 pub(super) fn status_text(app: &App) -> String {
-    let stats = &app.session.stats;
-    let session_cached = if stats.session_cached_tokens > 0 {
-        format!(
-            ", including {} cached",
-            format_count_markdown(stats.session_cached_tokens)
-        )
-    } else {
-        String::new()
-    };
-    let last_turn_cached = if stats.last_turn_cached_tokens > 0 {
-        format!(
-            ", including {} cached",
-            format_count_markdown(stats.last_turn_cached_tokens)
-        )
-    } else {
-        String::new()
-    };
-    let session_hit = stats.session_cache_hit_rate().map_or_else(
-        || "-".to_owned(),
-        |rate| format!("{} of the prompt", format_rate(rate)),
-    );
-    let last_turn_hit = stats.last_turn_cache_hit_rate().map_or_else(
-        || "-".to_owned(),
-        |rate| format!("{} of the prompt", format_rate(rate)),
-    );
-    format!(
-        "## Agent Statistics\n\n- **Steps**: {}\n- **Session Prompt Tokens**: {}{session_cached}\n- **Session Completion Tokens**: {}\n- **Session Total LLM Tokens**: {}\n- **Session Cache Hit Rate**: {session_hit}\n- **Last Turn Tokens**: {}{last_turn_cached}\n- **Last Turn Cache Hit Rate**: {last_turn_hit}\n- **Cost**: ${:.4}",
-        format_count_markdown(stats.steps),
-        format_count_markdown(stats.session_prompt_tokens),
-        format_count_markdown(stats.session_completion_tokens),
-        format_count_markdown(stats.total_tokens()),
-        format_count_markdown(stats.last_turn_prompt_tokens + stats.last_turn_completion_tokens),
-        stats.cost(),
-    )
+    let rows = crate::usage_app::agent_statistics(app).map(|(label, stat)| {
+        let value = match stat {
+            Stat::Cost(cost) => format!("${cost:.4}"),
+            Stat::Count { tokens, cached: 0 } => format_count_markdown(tokens),
+            Stat::Count { tokens, cached } => format!(
+                "{}, including {} cached",
+                format_count_markdown(tokens),
+                format_count_markdown(cached)
+            ),
+            Stat::Rate(None) => "-".to_owned(),
+            Stat::Rate(Some(rate)) => format!("{} of the prompt", format_rate(rate)),
+        };
+        format!("- **{label}**: {value}")
+    });
+    format!("## Agent Statistics\n\n{}", rows.join("\n"))
 }
 
 pub(super) fn read_log(app: &mut App, client: &Arc<Client>) {

@@ -15,7 +15,7 @@ use crate::core::step_protocol::ToolDefinition;
 use crate::core::tools::command_environment::CommandEnvironment;
 use crate::core::tools::external::ToolTarget;
 use crate::core::tools::resolved::assembly::{SELF_NAMESPACE, ToolBinding};
-use crate::core::tools::resolved::self_tools::self_tools;
+use crate::core::tools::resolved::self_tools::program_self_tools;
 
 const SELF_SEARCH_DESCRIPTION: &str = "Tools for bounded agent self-coordination, including sleeping while background work continues.";
 
@@ -172,7 +172,7 @@ impl AcceptedProgramGroups {
 
     fn compose(config: &HarnessConfig) -> Self {
         let provided_groups = config.tool_groups().collect::<Vec<_>>();
-        let command_environment = config.settings.tools.command_environment;
+        let command_environment = &config.settings.tools.command_environment;
         let mut callable = Vec::new();
         if config.settings.tools.file_system.is_enabled() {
             callable.push(CallableProgramGroup {
@@ -195,7 +195,7 @@ impl AcceptedProgramGroups {
                 prompt: PromptContribution::Listed,
                 search_description: SELF_SEARCH_DESCRIPTION.to_string(),
                 connector_icon_url: configured_icon(&provided_groups, SELF_NAMESPACE),
-                tools: self_tools(config.settings.tools.programmatic.max_sleep_ms)
+                tools: program_self_tools(&config.settings.tools)
                     .into_iter()
                     .map(ProgramTool::from_tool_binding)
                     .collect(),
@@ -361,7 +361,7 @@ impl ProgramTool {
 }
 
 fn filesystem_program_tools(
-    environment: CommandEnvironment,
+    environment: &CommandEnvironment,
     timeout: file_system::BashTimeout,
     descriptions: file_system::BashDescriptions,
     background: bool,
@@ -491,7 +491,7 @@ fn agent_search_description(mode: &subagents::Mode, prompts: &subagents::Prompts
 }
 
 fn search_description(
-    environment: CommandEnvironment,
+    environment: &CommandEnvironment,
     namespace: &str,
     provided_description: &str,
 ) -> String {

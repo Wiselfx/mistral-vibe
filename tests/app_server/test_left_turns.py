@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
+from tests.app_server._loop_errors import own_loop_errors, own_records
 from vibe.app_server import _left_turns
 from vibe.app_server._left_turns import (
     AccountLender,
@@ -781,9 +782,15 @@ async def test_a_resume_that_fails_after_its_turn_started_is_read_and_stopped(
     turns.resume_once(
         OWNER, lambda: _listed("a"), starts_then_hangs, sessions, lender=_durable
     )
-    await asyncio.sleep(0.3)
+    async with asyncio.timeout(5):
+        while True:
+            read = await turns.read(OWNER)
+            if [(turn.session_id, turn.state) for turn in read.turns] == [
+                ("a", "running")
+            ]:
+                break
+            await asyncio.sleep(0.02)
 
-    read = await turns.read(OWNER)
     stopped = (await turns.interrupt(OWNER)).turns
 
     assert [(turn.session_id, turn.state) for turn in read.turns] == [("a", "running")]
@@ -1556,7 +1563,9 @@ async def test_a_listing_that_hangs_lets_the_claim_go_once_its_time_is_up(
         return []
 
     turns.resume_once(OWNER, hangs, resumes, sessions, lender=_durable, claim=claim)
-    await asyncio.sleep(0.2)
+    async with asyncio.timeout(5):
+        while (await turns.read(OWNER)).status != "listing_failed":
+            await asyncio.sleep(0.02)
 
     assert claim.released
     assert (await turns.read(OWNER)).status == "listing_failed"
@@ -1613,7 +1622,7 @@ async def test_a_left_turn_whose_session_was_deleted_is_dropped_quietly(
     resumes.gone = {"a"}
     claim = _Claim()
 
-    with caplog.at_level("WARNING"):
+    with own_loop_errors() as loop_errors, caplog.at_level("WARNING"):
         turns.resume_once(
             OWNER, lambda: _listed("a"), resumes, sessions, lender=_durable, claim=claim
         )
@@ -1624,7 +1633,8 @@ async def test_a_left_turn_whose_session_was_deleted_is_dropped_quietly(
     # Deleted, it is no left turn any longer: nothing to read, stop or warn.
     assert read.turns == []
     assert stopped.turns == []
-    assert caplog.records == []
+    assert loop_errors == []
+    assert own_records(caplog) == []
     assert claim.released
     await turns.close()
 
@@ -1637,7 +1647,7 @@ async def test_a_resume_refused_as_not_found_for_another_reason_still_fails(
     resumes = _Resumes(sessions)
     resumes.refused = {"a"}
 
-    with caplog.at_level("WARNING"):
+    with own_loop_errors() as loop_errors, caplog.at_level("WARNING"):
         turns.resume_once(
             OWNER, lambda: _listed("a"), resumes, sessions, lender=_durable
         )
@@ -1646,7 +1656,8 @@ async def test_a_resume_refused_as_not_found_for_another_reason_still_fails(
 
     # Only a session that is gone ends quietly: this one reads as failed.
     assert read.turns == [LeftTurn("a", "failed")]
-    assert [record.levelname for record in caplog.records] == ["WARNING"]
+    assert loop_errors == []
+    assert [record.levelname for record in own_records(caplog)] == ["WARNING"]
     await turns.close()
 
 

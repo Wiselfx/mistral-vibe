@@ -36,7 +36,12 @@ from mistralai_vibe_local_harness.vibe._http_transport import (
     proxy_settings,
 )
 from mistralai_vibe_local_harness.vibe._mcp_before_call import BeforeCallStep
-from mistralai_vibe_local_harness.vibe._mcp_command import not_found_message
+from mistralai_vibe_local_harness.vibe._mcp_command import (
+    names_a_path,
+    not_found_message,
+    path_not_found_message,
+    working_folder,
+)
 from mistralai_vibe_local_harness.vibe._mcp_models import (
     JsonObject,
     JsonSchema,
@@ -55,9 +60,18 @@ from mistralai_vibe_local_harness.vibe._mcp_models import (
     MCPTransportFactory,
     ResolvedMCPServerConfig,
 )
+from mistralai_vibe_local_harness.vibe._mcp_stdio_reader import (
+    install_message_joining_reader,
+)
 from mistralai_vibe_local_harness.vibe._ssl import build_ssl_context
 
 logger = logging.getLogger(__name__)
+
+# Process-wide, on purpose: the SDK builds its stdout reader inside `stdio_client`,
+# so every stdio client of the process reads through the replacement; see
+# `_mcp_stdio_reader`.
+install_message_joining_reader()
+
 _JSON_VALUE = TypeAdapter(JsonValue)
 _JSON_SCHEMA = TypeAdapter(JsonSchema)
 _TRANSPORT_FAILURES = (
@@ -439,7 +453,11 @@ class _StdioConnection(MCPClientConnection):
         command = server.program or server.command
         if server.program is not None and not os.path.isfile(server.program):
             # Gone since the configuration found it.
-            raise MCPCommandNotFound(not_found_message(server.command))
+            raise MCPCommandNotFound(
+                path_not_found_message(server.command, working_folder(server.cwd))
+                if names_a_path(server.command)
+                else not_found_message(server.command)
+            )
         stack = AsyncExitStack()
         stderr = tempfile.TemporaryFile(mode="w+", encoding="utf-8")
         try:

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import configparser
 import errno
 import json
 import logging
@@ -73,6 +74,80 @@ def test_resolve_token_store_auto_uses_keyring_when_present_and_falls_back_when_
 
         monkeypatch.setenv(TOKEN_STORE_ENV_VAR, "keyring")
         assert resolve_token_store() == (TokenStoreKind.KEYRING, False)
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        PermissionError(
+            13, "Permission denied", "/home/user/.config/python_keyring/keyringrc.cfg"
+        ),
+        OSError("unreadable keyring config"),
+        configparser.ParsingError("keyringrc.cfg"),
+        UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start byte"),
+    ],
+    ids=["permission_error", "os_error", "configparser_error", "unicode_error"],
+)
+def test_has_keyring_backend_degrades_cleanly_on_unreadable_keyring_config(
+    monkeypatch: pytest.MonkeyPatch, error: Exception
+) -> None:
+    def _broken_keyring() -> object:
+        raise error
+
+    monkeypatch.setattr(keyring, "get_keyring", _broken_keyring)
+    monkeypatch.delenv(TOKEN_STORE_ENV_VAR, raising=False)
+
+    assert has_keyring_backend() is False
+    assert resolve_token_store() == (TokenStoreKind.FILE, True)
+
+    monkeypatch.setenv(TOKEN_STORE_ENV_VAR, "keyring")
+    assert resolve_token_store() == (TokenStoreKind.KEYRING, False)
+
+
+def test_has_keyring_backend_degrades_cleanly_on_secretstorage_and_dbus_errors(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import types
+
+    class _FakeSecretStorageError(Exception):
+        pass
+
+    class _FakeDBusError(Exception):
+        pass
+
+    fake_ss = types.ModuleType("secretstorage.exceptions")
+    fake_ss.SecretStorageException = _FakeSecretStorageError  # type: ignore[attr-defined]
+    fake_jeepney = types.ModuleType("jeepney.wrappers")
+    fake_jeepney.DBusErrorResponse = _FakeDBusError  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "secretstorage.exceptions", fake_ss)
+    monkeypatch.setitem(sys.modules, "jeepney.wrappers", fake_jeepney)
+
+    for error in (
+        _FakeSecretStorageError("dbus_init failed"),
+        _FakeDBusError("ServiceUnknown"),
+    ):
+        monkeypatch.setattr(
+            keyring, "get_keyring", lambda err=error: (_ for _ in ()).throw(err)
+        )
+        assert has_keyring_backend() is False
+
+
+def test_token_store_does_not_eagerly_import_secretstorage_or_jeepney() -> None:
+    import subprocess
+
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import sys, vibe.utils.token_store; "
+            "assert 'secretstorage' not in sys.modules; "
+            "assert 'jeepney' not in sys.modules",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
 
 
 def test_file_token_store_creates_and_tightens_permissions_and_deletes_when_empty(
@@ -256,16 +331,44 @@ def test_file_token_store_rejects_symlinks_and_foreign_owner(
         FileTokenStore(lambda: owned).get("k")
 
 
+def test_file_token_store_recover_corrupt_on_write_keeps_fail_closed_reads_and_other_keys(
+    tmp_path: Path,
+) -> None:
+    token_file = tmp_path / "tokens.json"
+    store = FileTokenStore(lambda: token_file, recover_corrupt_on_write=True)
+
+    store.set("file_key", "file-val")
+    store.set("fallback_key", "fallback-val")
+    assert store.get("file_key") == "file-val"
+    assert store.get("fallback_key") == "fallback-val"
+
+    store.delete("fallback_key")
+    assert store.get("fallback_key") is None
+    assert store.get("file_key") == "file-val"
+
+    token_file.write_text("{corrupt", encoding="utf-8")
+    with pytest.raises(InvalidTokenStoreFileError):
+        store.get("file_key")
+
+    store.set("file_key", "recovered")
+    assert store.get("file_key") == "recovered"
+
+    token_file.write_text("{corrupt-again", encoding="utf-8")
+    store.delete("file_key")
+    assert not token_file.exists()
+
+
 @pytest.mark.parametrize(
-    ("single_entry", "recover_on_corrupt"),
-    [(False, True), (True, False)],
-    ids=["mcp_recover", "oidc_single_entry"],
+    ("single_entry", "recover_on_corrupt", "recover_corrupt_on_write"),
+    [(False, True, False), (True, False, False), (False, False, True)],
+    ids=["mcp_recover", "sealed_single_entry", "oidc_multi_entry"],
 )
 def test_file_token_store_preserves_unsupported_format_version_file(
     tmp_path: Path,
     caplog: pytest.LogCaptureFixture,
     single_entry: bool,
     recover_on_corrupt: bool,
+    recover_corrupt_on_write: bool,
 ) -> None:
     token_file = tmp_path / "tokens.json"
     future_payload = json.dumps({"version": 99, "entries": {"k": "future-secret"}})
@@ -277,6 +380,7 @@ def test_file_token_store_preserves_unsupported_format_version_file(
         lambda: token_file,
         single_entry=single_entry,
         recover_on_corrupt=recover_on_corrupt,
+        recover_corrupt_on_write=recover_corrupt_on_write,
     )
 
     with caplog.at_level(logging.WARNING, logger="vibe"):

@@ -9,8 +9,8 @@ use serde_json::json;
 use crate::app::App;
 use crate::commands::CommandEvent;
 use crate::input::deliver;
-use crate::server::request_error::describe;
-use crate::server::{method, Client, ContextBreakdown, RequestFailure};
+use crate::server::request_error::{describe, unsupported};
+use crate::server::{method, Client, ContextBreakdown};
 
 /// The open `/context` app.
 #[derive(Default)]
@@ -29,6 +29,7 @@ pub enum Event {
 
 /// `/context` and the footer's token counter: open the app and read the breakdown.
 pub fn open(app: &mut App, client: &Arc<Client>) {
+    crate::usage_app::close(app);
     app.context_app.open = true;
     app.context_app.breakdown = None;
     app.context_app.error = None;
@@ -66,7 +67,7 @@ fn read(app: &mut App, client: &Arc<Client>) {
                 )
                 .await
                 .map_err(|error| {
-                    if unsupported_rpc(&error) {
+                    if unsupported(&error) {
                         UNSUPPORTED.to_owned()
                     } else {
                         describe(&error)
@@ -106,14 +107,6 @@ pub fn apply_event(app: &mut App, generation: u64, event: Event) {
 
 /// The legacy backend answers unknown methods with `not_implemented`.
 const UNSUPPORTED: &str = "unsupported";
-
-fn unsupported_rpc(error: &anyhow::Error) -> bool {
-    matches!(
-        error.downcast_ref::<RequestFailure>(),
-        Some(RequestFailure::Rpc(rpc))
-            if matches!(rpc.code().as_str(), "not_implemented" | "method_not_found" | "-32601")
-    )
-}
 
 /// The app owns the keyboard while open; Esc/q close it.
 pub fn handle_key(app: &mut App, key: KeyEvent) {

@@ -41,6 +41,7 @@ from vibe.setup.auth._auth_mechanism import (
 )
 from vibe.setup.auth._oidc_migration import (
     OIDC_MIGRATION_ENV_VAR,
+    OIDC_MIGRATION_MODE_ENV_VAR,
     OidcMigrationEligibility,
 )
 from vibe.setup.auth.whoami import WhoAmIResult
@@ -67,6 +68,19 @@ class _FakeAccountHost:
 
     def set_user_plan(self, user_plan: str | None) -> None:
         self.user_plan = user_plan
+
+    def peek_account_whoami(
+        self, *, console_base_url: str, principal: str
+    ) -> WhoAmIResult | None:
+        return None
+
+    def peek_oidc_recovery_eligibility(self, *, principal: str) -> Any:
+        return None
+
+    def record_oidc_recovery_eligibility(
+        self, *, principal: str | None, recovery: Any
+    ) -> None:
+        pass
 
     async def apply_account_whoami(
         self, *, console_base_url: str, principal: str | None, whoami: WhoAmIResult
@@ -114,6 +128,7 @@ def _clean_account_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
         "VIBE_TOKEN_STORE",
         "MISTRAL_API_KEY",
         OIDC_MIGRATION_ENV_VAR,
+        OIDC_MIGRATION_MODE_ENV_VAR,
     ):
         monkeypatch.delenv(var, raising=False)
     clear_auth_mechanism_cache()
@@ -301,6 +316,7 @@ class _FakeAttempt:
     started_at: float = 0.0
     error_type: str | None = None
     error_reason: str | None = None
+    storage_notice: str | None = None
 
 
 class _FakeOidcService:
@@ -2149,6 +2165,427 @@ async def test_setup_oidc_captures_client_session_env_for_shell_key_preservation
 
 
 @pytest.mark.asyncio
+async def test_account_view_serializes_oidc_migration_mode_and_omits_when_none(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _clean_account_env(monkeypatch, tmp_path)
+    config = build_test_vibe_config()
+    creds = lambda _env: ApiKeyPlatformCredentialProvider.from_api_key(
+        "vibe-secret-key-012345"
+    )
+    vibe_whoami = WhoAmIResult(
+        plan_type=AccountPlanKind.CHAT,
+        plan_name="INDIVIDUAL",
+        customer_id="cust-1",
+        api_key_scope="vibe",
+    )
+
+    # Off -> both offerOidcMigration and oidcMigrationMode omitted.
+    ctrl_off = AccountController(
+        _FakeAccountHost(config),
+        _StubGateway(vibe_whoami),
+        billing_gateway=_NoBilling(),
+        credentials=creds,
+        client_entrypoint=lambda: "cli",
+    )
+    with patch(
+        "vibe.app_server._provider_auth.active_credential_source",
+        return_value=ProviderCredentialSourceKind.OS_KEYRING,
+    ):
+        view_off = await ctrl_off.read()
+    wire_off = view_off.model_dump(mode="json", by_alias=True)
+    assert view_off.offer_oidc_migration is False
+    assert view_off.oidc_migration_mode is None
+    assert "offerOidcMigration" not in wire_off
+    assert "oidcMigrationMode" not in wire_off
+
+    # Soft -> offerOidcMigration=True and oidcMigrationMode="soft".
+    ctrl_soft = AccountController(
+        _FakeAccountHost(
+            config, growthbook_variants={ExperimentName.OIDC_MIGRATION.value: True}
+        ),
+        _StubGateway(vibe_whoami),
+        billing_gateway=_NoBilling(),
+        credentials=creds,
+        client_entrypoint=lambda: "cli",
+    )
+    with patch(
+        "vibe.app_server._provider_auth.active_credential_source",
+        return_value=ProviderCredentialSourceKind.OS_KEYRING,
+    ):
+        view_soft = await ctrl_soft.read()
+    wire_soft = view_soft.model_dump(mode="json", by_alias=True)
+    assert view_soft.offer_oidc_migration is True
+    assert view_soft.oidc_migration_mode == "soft"
+    assert wire_soft["offerOidcMigration"] is True
+    assert wire_soft["oidcMigrationMode"] == "soft"
+
+    # Forced with explicit api_key_scope="vibe" -> oidcMigrationMode="forced".
+    ctrl_forced = AccountController(
+        _FakeAccountHost(
+            config,
+            growthbook_variants={ExperimentName.OIDC_MIGRATION_MODE.value: "forced"},
+        ),
+        _StubGateway(vibe_whoami),
+        billing_gateway=_NoBilling(),
+        credentials=creds,
+        client_entrypoint=lambda: "cli",
+    )
+    with patch(
+        "vibe.app_server._provider_auth.active_credential_source",
+        return_value=ProviderCredentialSourceKind.OS_KEYRING,
+    ):
+        view_forced = await ctrl_forced.read()
+        check_forced = await ctrl_forced.check_oidc_migration_eligibility()
+    wire_forced = view_forced.model_dump(mode="json", by_alias=True)
+    assert view_forced.offer_oidc_migration is True
+    assert view_forced.oidc_migration_mode == "forced"
+    assert wire_forced["offerOidcMigration"] is True
+    assert wire_forced["oidcMigrationMode"] == "forced"
+    assert check_forced == OidcMigrationEligibility(
+        eligible=True, expected_customer_id="cust-1"
+    )
+
+    # Forced rollout with legacy backend omitting api_key_scope -> downgraded to "soft".
+    legacy_whoami = WhoAmIResult(
+        plan_type=AccountPlanKind.CHAT,
+        plan_name="INDIVIDUAL",
+        customer_id="cust-1",
+        api_key_scope=None,
+    )
+    ctrl_legacy = AccountController(
+        _FakeAccountHost(
+            config,
+            growthbook_variants={ExperimentName.OIDC_MIGRATION_MODE.value: "forced"},
+        ),
+        _StubGateway(legacy_whoami),
+        billing_gateway=_NoBilling(),
+        credentials=creds,
+        client_entrypoint=lambda: "cli",
+    )
+    with patch(
+        "vibe.app_server._provider_auth.active_credential_source",
+        return_value=ProviderCredentialSourceKind.OS_KEYRING,
+    ):
+        view_legacy = await ctrl_legacy.read()
+    assert view_legacy.offer_oidc_migration is True
+    assert view_legacy.oidc_migration_mode == "soft"
+
+    # Forced rollout with workspace PAYG key + include_payg -> downgraded to "soft".
+    payg_whoami = WhoAmIResult(
+        plan_type=AccountPlanKind.API,
+        plan_name="PAY_AS_YOU_GO",
+        customer_id="cust-2",
+        api_key_scope="workspace",
+    )
+    ctrl_payg = AccountController(
+        _FakeAccountHost(
+            config,
+            growthbook_variants={
+                ExperimentName.OIDC_MIGRATION_MODE.value: "forced",
+                ExperimentName.OIDC_MIGRATION_INCLUDE_PAYG.value: True,
+            },
+        ),
+        _StubGateway(payg_whoami),
+        billing_gateway=_NoBilling(),
+        credentials=creds,
+        client_entrypoint=lambda: "cli",
+    )
+    with patch(
+        "vibe.app_server._provider_auth.active_credential_source",
+        return_value=ProviderCredentialSourceKind.OS_KEYRING,
+    ):
+        view_payg = await ctrl_payg.read()
+    assert view_payg.offer_oidc_migration is True
+    assert view_payg.oidc_migration_mode == "soft"
+
+    # Forced rollout with PR #100731 is_vibe_api_key=True (no api_key_scope) -> "forced".
+    vibe_bool_whoami = WhoAmIResult(
+        plan_type=AccountPlanKind.CHAT,
+        plan_name="INDIVIDUAL",
+        customer_id="cust-3",
+        is_vibe_api_key=True,
+    )
+    ctrl_bool_forced = AccountController(
+        _FakeAccountHost(
+            config,
+            growthbook_variants={ExperimentName.OIDC_MIGRATION_MODE.value: "forced"},
+        ),
+        _StubGateway(vibe_bool_whoami),
+        billing_gateway=_NoBilling(),
+        credentials=creds,
+        client_entrypoint=lambda: "cli",
+    )
+    with patch(
+        "vibe.app_server._provider_auth.active_credential_source",
+        return_value=ProviderCredentialSourceKind.OS_KEYRING,
+    ):
+        view_bool_forced = await ctrl_bool_forced.read()
+    assert view_bool_forced.offer_oidc_migration is True
+    assert view_bool_forced.oidc_migration_mode == "forced"
+
+    # PR #100731 is_vibe_api_key=False on API plan + include_payg -> "soft" (never forced).
+    payg_bool_whoami = WhoAmIResult(
+        plan_type=AccountPlanKind.API,
+        plan_name="PAY_AS_YOU_GO",
+        customer_id="cust-4",
+        is_vibe_api_key=False,
+    )
+    ctrl_bool_payg = AccountController(
+        _FakeAccountHost(
+            config,
+            growthbook_variants={
+                ExperimentName.OIDC_MIGRATION_MODE.value: "forced",
+                ExperimentName.OIDC_MIGRATION_INCLUDE_PAYG.value: True,
+            },
+        ),
+        _StubGateway(payg_bool_whoami),
+        billing_gateway=_NoBilling(),
+        credentials=creds,
+        client_entrypoint=lambda: "cli",
+    )
+    with patch(
+        "vibe.app_server._provider_auth.active_credential_source",
+        return_value=ProviderCredentialSourceKind.OS_KEYRING,
+    ):
+        view_bool_payg = await ctrl_bool_payg.read()
+    assert view_bool_payg.offer_oidc_migration is True
+    assert view_bool_payg.oidc_migration_mode == "soft"
+
+    # PR #100731 is_vibe_api_key=False on CHAT plan -> fails closed (None).
+    contradictory_whoami = WhoAmIResult(
+        plan_type=AccountPlanKind.CHAT,
+        plan_name="INDIVIDUAL",
+        customer_id="cust-5",
+        is_vibe_api_key=False,
+    )
+    ctrl_bool_false = AccountController(
+        _FakeAccountHost(
+            config,
+            growthbook_variants={
+                ExperimentName.OIDC_MIGRATION_MODE.value: "forced",
+                ExperimentName.OIDC_MIGRATION_INCLUDE_PAYG.value: True,
+            },
+        ),
+        _StubGateway(contradictory_whoami),
+        billing_gateway=_NoBilling(),
+        credentials=creds,
+        client_entrypoint=lambda: "cli",
+    )
+    with patch(
+        "vibe.app_server._provider_auth.active_credential_source",
+        return_value=ProviderCredentialSourceKind.OS_KEYRING,
+    ):
+        view_bool_false = await ctrl_bool_false.read()
+    assert view_bool_false.offer_oidc_migration is False
+    assert view_bool_false.oidc_migration_mode is None
+
+
+@pytest.mark.asyncio
+async def test_forced_mode_account_read_does_not_wait_for_slow_billing(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import asyncio
+    import time
+
+    _clean_account_env(monkeypatch, tmp_path)
+
+    slow = [True]
+
+    class _SlowBilling:
+        async def read(self, **kwargs):
+            from vibe.app_server._billing import BillingRead, BudgetDetail, BudgetResult
+
+            if slow[0]:
+                await asyncio.sleep(10.0)
+                return BillingRead()
+            await asyncio.sleep(0.05)
+            return BillingRead(
+                budget=BudgetResult(
+                    vibe_budget=BudgetDetail(usage_percentage=25.0, initial_budget=10.0)
+                )
+            )
+
+    config = build_test_vibe_config()
+    whoami = WhoAmIResult(
+        plan_type=AccountPlanKind.CHAT,
+        plan_name="INDIVIDUAL",
+        customer_id="cust-1",
+        api_key_scope="vibe",
+    )
+    controller = AccountController(
+        _FakeAccountHost(
+            config,
+            growthbook_variants={ExperimentName.OIDC_MIGRATION_MODE.value: "forced"},
+        ),
+        _StubGateway(whoami),
+        billing_gateway=_SlowBilling(),
+        credentials=lambda _env: ApiKeyPlatformCredentialProvider.from_api_key(
+            "vibe-secret-key-012345"
+        ),
+        client_entrypoint=lambda: "cli",
+    )
+    started = time.monotonic()
+    with patch(
+        "vibe.app_server._provider_auth.active_credential_source",
+        return_value=ProviderCredentialSourceKind.OS_KEYRING,
+    ):
+        view = await controller.read()
+        elapsed = time.monotonic() - started
+        slow[0] = False
+        follow_up = await controller.read()
+    assert elapsed < 0.5
+    assert view.status is AccountStatus.READY
+    assert view.offer_oidc_migration is True
+    assert view.oidc_migration_mode == "forced"
+    assert view.plan is not None
+    assert view.plan.title == "Pro"
+    assert view.budget is None
+    assert follow_up.budget is not None
+    assert follow_up.budget.usage_percentage == 25.0
+
+
+@pytest.mark.asyncio
+async def test_forced_mode_setup_oidc_start_rechecks_eligibility_and_customer_id(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _clean_account_env(monkeypatch, tmp_path)
+    write_persisted_auth_mechanism(AuthMechanism.API_KEY)
+    config = build_test_vibe_config()
+    whoami = WhoAmIResult(
+        plan_type=AccountPlanKind.CHAT,
+        plan_name="INDIVIDUAL",
+        customer_id="cust-expected",
+        api_key_scope="vibe",
+    )
+    # Only vibe_cli_oidc_migration_mode="forced" is enabled (legacy boolean is False).
+    controller = AccountController(
+        _FakeAccountHost(
+            config,
+            growthbook_variants={ExperimentName.OIDC_MIGRATION_MODE.value: "forced"},
+        ),
+        _StubGateway(whoami),
+        billing_gateway=_NoBilling(),
+        credentials=lambda _env: ApiKeyPlatformCredentialProvider.from_api_key(
+            "vibe-secret-key-012345"
+        ),
+        client_entrypoint=lambda: "cli",
+    )
+
+    attempt = _FakeAttempt(status="waiting")
+    removed: list[str] = []
+    handler = SetupOidcHandler(
+        on_auth_mechanism_selected=lambda mech: mech,
+        check_migration_eligibility=lambda _client: (
+            controller.check_oidc_migration_eligibility()
+        ),
+        fetch_oidc_customer_id=_oidc_customer("cust-different"),
+    )
+    handler._service = _FakeOidcService(attempt)  # type: ignore[assignment]
+
+    with (
+        patch(
+            "vibe.app_server._provider_auth.active_credential_source",
+            return_value=ProviderCredentialSourceKind.OS_KEYRING,
+        ),
+        patch(
+            "vibe.setup.auth.api_key_persistence.remove_stored_api_key",
+            side_effect=lambda env_key, **_kw: removed.append(env_key) or True,
+        ),
+    ):
+        await handler.dispatch(
+            "setup/oidc-start",
+            {"removeStoredApiKey": True},
+            client_info=_cli_client("cli"),
+        )
+        write_persisted_auth_mechanism(AuthMechanism.OIDC)
+        attempt.status = "completed"
+        poll = await handler.dispatch(
+            "setup/oidc-poll",
+            {"attemptId": "attempt-1"},
+            client_info=_cli_client("cli"),
+        )
+
+    assert isinstance(poll, OidcPollResponse)
+    assert poll.status == "completed"
+    assert poll.stored_api_key_removal == "account_mismatch"
+    assert removed == []
+
+
+@pytest.mark.asyncio
+async def test_account_controller_downgrades_disk_cached_forced_variant_to_soft(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from vibe.app_server._cached_layers import _apply_cached_experiment_variants
+    from vibe.core.experiments.models import EvalResponse, FeatureDefinition
+
+    _clean_account_env(monkeypatch, tmp_path)
+    config = build_test_vibe_config()
+    host = _FakeAccountHost(config)
+    layer = GrowthbookLayer()
+    host.config_orchestrator.insert_layer(layer, 0)
+
+    cached_eval = EvalResponse(
+        features={
+            ExperimentName.OIDC_MIGRATION_MODE.value: FeatureDefinition(
+                defaultValue="forced"
+            )
+        }
+    )
+    with patch(
+        "vibe.app_server._cached_layers.load_cached_eval_response",
+        return_value=cached_eval,
+    ):
+        await _apply_cached_experiment_variants(host.config_orchestrator)
+
+    assert layer.from_cache is True
+    whoami = WhoAmIResult(
+        plan_type=AccountPlanKind.CHAT,
+        plan_name="INDIVIDUAL",
+        customer_id="cust-1",
+        api_key_scope="vibe",
+    )
+    controller = AccountController(
+        host,
+        _StubGateway(whoami),
+        billing_gateway=_NoBilling(),
+        credentials=lambda _env: ApiKeyPlatformCredentialProvider.from_api_key(
+            "vibe-secret-key-012345"
+        ),
+        client_entrypoint=lambda: "cli",
+    )
+
+    with patch(
+        "vibe.app_server._provider_auth.active_credential_source",
+        return_value=ProviderCredentialSourceKind.OS_KEYRING,
+    ):
+        cached_view = await controller.read()
+    assert cached_view.offer_oidc_migration is True
+    assert cached_view.oidc_migration_mode == "soft"
+
+    # Explicit local env var still activates forced mode for QA/testing.
+    monkeypatch.setenv(OIDC_MIGRATION_MODE_ENV_VAR, "forced")
+    with patch(
+        "vibe.app_server._provider_auth.active_credential_source",
+        return_value=ProviderCredentialSourceKind.OS_KEYRING,
+    ):
+        env_view = await controller.read()
+    assert env_view.oidc_migration_mode == "forced"
+    monkeypatch.delenv(OIDC_MIGRATION_MODE_ENV_VAR)
+
+    # Once live eval confirms the variants, forced mode activates.
+    layer.set_variants(
+        {ExperimentName.OIDC_MIGRATION_MODE.value: "forced"}, from_cache=False
+    )
+    with patch(
+        "vibe.app_server._provider_auth.active_credential_source",
+        return_value=ProviderCredentialSourceKind.OS_KEYRING,
+    ):
+        live_view = await controller.read()
+    assert live_view.oidc_migration_mode == "forced"
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("is_process_env", "prior_mechanism"),
     [
@@ -3009,3 +3446,74 @@ async def test_poll_does_not_snapshot_replacement_session_when_attempt_captured_
     assert reloaded is not None
     assert reloaded.subject == "sub-2"
     assert reloaded.tenant is None
+
+
+@pytest.mark.asyncio
+async def test_migration_legacy_api_key_cleanup_ignores_skip_keyring_sign_out(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """OIDC migration's legacy-key cleanup must never honor
+    ``VIBE_SKIP_KEYRING_SIGN_OUT=1``:
+    - With a working keyring, it deletes the legacy key and reports ``"removed"``
+      (never ``"skipped"``).
+    - With a broken keyring, it fails with ``"failed"`` instead of silently
+      swallowing the keyring error.
+    """
+    import keyring
+    from keyring.errors import KeyringError, PasswordDeleteError
+
+    from vibe.app_server._setup_oidc_migration import cleanup_migrated_api_key
+    from vibe.utils.keyring import (
+        SKIP_KEYRING_SIGN_OUT_ENV_VAR,
+        get_api_key_from_keyring,
+        set_api_key_in_keyring,
+    )
+
+    _clean_account_env(monkeypatch, tmp_path)
+    monkeypatch.delenv("VIBE_TEST_DISABLE_KEYRING", raising=False)
+    monkeypatch.setattr("vibe.utils.keyring._should_use_macos_security", lambda: False)
+    monkeypatch.setenv(SKIP_KEYRING_SIGN_OUT_ENV_VAR, "1")
+
+    stored: dict[tuple[str, str], str] = {}
+
+    def _get(service: str, username: str) -> str | None:
+        return stored.get((service, username))
+
+    def _set(service: str, username: str, password: str) -> None:
+        stored[(service, username)] = password
+
+    def _delete(service: str, username: str) -> None:
+        if (service, username) not in stored:
+            raise PasswordDeleteError("missing")
+        del stored[(service, username)]
+
+    monkeypatch.setattr(keyring, "get_password", _get)
+    monkeypatch.setattr(keyring, "set_password", _set)
+    monkeypatch.setattr(keyring, "delete_password", _delete)
+
+    write_persisted_auth_mechanism(AuthMechanism.OIDC)
+    set_api_key_in_keyring("MISTRAL_API_KEY", "sk-legacy-keyring")
+
+    removal, shell_preserved = await cleanup_migrated_api_key(
+        bound=AuthMechanism.OIDC,
+        expected_customer_id="cust-1",
+        fetch_oidc_customer_id=_oidc_customer("cust-1"),
+        on_api_key_migrated=None,
+    )
+    assert removal == "removed"
+    assert shell_preserved is False
+    assert get_api_key_from_keyring("MISTRAL_API_KEY") is None
+    assert stored == {}
+
+    # Broken keyring: migration cleanup must report "failed", NOT honor skip flag.
+    def _broken_delete(_service: str, _username: str) -> None:
+        raise KeyringError("Secret Service unavailable")
+
+    monkeypatch.setattr(keyring, "delete_password", _broken_delete)
+    removal_failed, _ = await cleanup_migrated_api_key(
+        bound=AuthMechanism.OIDC,
+        expected_customer_id="cust-1",
+        fetch_oidc_customer_id=_oidc_customer("cust-1"),
+        on_api_key_migrated=None,
+    )
+    assert removal_failed == "failed"

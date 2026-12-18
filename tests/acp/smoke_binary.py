@@ -13,6 +13,7 @@ Tests:
   5. ACP initialize returns the expected agent info, and a new session
      offers the bundled built-in plugin skills
   6. (Linux) No ELF binaries require executable stack (GNU_STACK RWE)
+  7. Frozen background-process helper runs start/output/shutdown
 """
 
 from __future__ import annotations
@@ -25,6 +26,7 @@ import os
 from pathlib import Path
 import platform
 import re
+import runpy
 import struct
 import subprocess
 import sys
@@ -292,7 +294,8 @@ def test_setup_renders_onboarding(binary: Path) -> None:
 
 
 async def test_acp_session(binary: Path) -> None:
-    with tempfile.TemporaryDirectory() as tmp:
+    # On Windows a child of the binary can still hold vibe.log open after it stops.
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
         # The session must see the bundled skills only, not the user's.
         home = Path(tmp) / "home"
         home.mkdir()
@@ -349,6 +352,14 @@ async def test_acp_session(binary: Path) -> None:
             print("PASS: ACP session offers the built-in plugin skills")
         finally:
             await _terminate(proc)
+
+
+def test_frozen_process_helper(binary: Path) -> None:
+    # almalinux:8 smoke runs this script directly with no `tests` package on PYTHONPATH.
+    app_server_smoke = (
+        Path(__file__).resolve().parents[1] / "app_server" / "smoke_binary.py"
+    )
+    runpy.run_path(str(app_server_smoke))["smoke_frozen_process_helper"](binary)
 
 
 # ---------------------------------------------------------------------------
@@ -501,6 +512,7 @@ def main() -> None:
     test_setup_renders_onboarding(binary)
     test_no_executable_stack(binary_dir)
     asyncio.run(test_acp_session(binary))
+    test_frozen_process_helper(binary)
 
     print("\nAll smoke tests passed!")
 

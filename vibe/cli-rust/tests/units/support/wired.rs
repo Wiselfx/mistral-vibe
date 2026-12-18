@@ -48,6 +48,12 @@ impl Wired {
         Self::with_client(client, frames, status)
     }
 
+    /// A generating session whose server answers only `methods` and leaves the others pending.
+    pub fn answering_only(methods: &'static [&'static str]) -> Self {
+        let (client, frames) = Client::stub_answering_only(methods);
+        Self::with_client(client, frames, generating())
+    }
+
     /// An idle session whose server refuses every request; `frames` stays empty.
     pub fn refusing() -> Self {
         let (_, frames) = mpsc::unbounded_channel();
@@ -95,7 +101,7 @@ impl Wired {
         submission::submit(&mut self.app, &self.client, &self.config_tx)
     }
 
-    /// Apply one server notification and assert the app handled it.
+    /// Apply one server notification and assert the app handled it, then run what waits, as the event loop does.
     pub fn notify(&mut self, method: &str, params: Value) {
         let notification = Notification {
             method: method.into(),
@@ -106,6 +112,7 @@ impl Wired {
             &self.client,
             &notification
         ));
+        vibe_rs::commands::waiting::flush(&mut self.app, &self.client, &self.config_tx);
     }
 
     /// The next frame the client writes, within five seconds.

@@ -16,6 +16,7 @@ pub(crate) fn locked_and_keyring_disabled() -> std::sync::MutexGuard<'static, ()
     std::env::set_var("VIBE_TEST_DISABLE_KEYRING", "1");
     let dir = ISOLATED_HOME.get_or_init(|| tempfile::tempdir().expect("isolated VIBE_HOME"));
     std::env::set_var("VIBE_HOME", dir.path());
+    std::env::set_var("LOCALAPPDATA", dir.path().join("localappdata"));
     std::env::remove_var("VIBE_TOKEN_STORE");
     std::env::remove_var("VIBE_CLI_OIDC_ENABLED");
     guard
@@ -110,6 +111,33 @@ fn stored_oidc_session_files_read_positive_and_respect_token_store() {
     std::env::set_var("VIBE_TOKEN_STORE", "unknown-backend");
     assert!(!default_key_present());
     std::env::remove_var("VIBE_TOKEN_STORE");
+
+    // Auto-mode fallback entry reads positive on Linux (always) and macOS over SSH,
+    // never in forced file/keyring modes or on macOS local GUI / Windows.
+    for var in ["SSH_CONNECTION", "SSH_TTY", "SSH_CLIENT"] {
+        std::env::remove_var(var);
+    }
+    std::fs::write(
+        home.path().join("oidc_tokens.json"),
+        r#"{"version":1,"entries":{"cli-oidc:v1:tokens:fallback":"{}"}}"#,
+    )
+    .unwrap();
+    #[cfg(target_os = "linux")]
+    assert!(default_key_present());
+    #[cfg(target_os = "macos")]
+    {
+        assert!(!default_key_present());
+        std::env::set_var("SSH_CONNECTION", "10.0.0.1 54321 10.0.0.2 22");
+        assert!(default_key_present());
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    assert!(!default_key_present());
+    std::env::set_var("VIBE_TOKEN_STORE", "file");
+    assert!(!default_key_present());
+    std::env::set_var("VIBE_TOKEN_STORE", "keyring");
+    assert!(!default_key_present());
+    std::env::remove_var("VIBE_TOKEN_STORE");
+    std::env::remove_var("SSH_CONNECTION");
     for invalid_payload in [
         r#"{"version":1,"entries":{}}"#,
         r#"{"version":2,"entries":{"cli-oidc:v1:tokens":"{}"}}"#,

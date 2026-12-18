@@ -3,6 +3,7 @@
 mod capture;
 mod dispatch;
 mod footer;
+mod gauge;
 mod option_gesture;
 pub mod pixels;
 mod screen;
@@ -50,6 +51,7 @@ pub enum MouseTarget {
     GoalRow,
     ThemePicker,
     ModelPicker,
+    OrgPicker,
     ThinkingPicker,
     ModePicker,
     TasksPanel,
@@ -60,8 +62,14 @@ pub enum MouseTarget {
     Loops,
     /// The highlighted loop's instructions under or beside the `/loop` rows, scrolled on their own.
     LoopsDetails,
+    /// The highlighted setting's details beside or under the `/config` rows, scrolled on their own.
+    ConfigDetails,
     /// The `/loop` add or edit form: a click focuses a field and moves its caret.
     LoopsForm,
+    /// The `/scratchpad` notes list.
+    Scratchpad,
+    /// The note `/scratchpad` shows, scrolled on its own.
+    ScratchpadNote,
     GoalConfirm,
     SessionsPage,
     /// The Sessions page preview's scrollbar: a drag scrolls its conversation.
@@ -79,10 +87,14 @@ pub enum MouseTarget {
     SkillsBody,
     McpOAuth,
     ConnectorAuth,
+    OidcRecovery,
     OidcMigration,
     DebugConsole,
     Config,
+    ConfigGroups,
     ConfigEditor,
+    ConfigTargets,
+    ConfigInput,
     ReleaseNotes,
     Trust,
     BottomBar,
@@ -359,17 +371,12 @@ fn handle_wheel(app: &mut App, event: MouseEvent) -> bool {
             | MouseTarget::OnboardingLinks
             | MouseTarget::OnboardingInputs
     );
-    if !onboarding
-        && app
-            .view
-            .bottom_app_selection_region
-            .contains((event.column, event.row))
-    {
+    let pos = (event.column, event.row);
+    if !onboarding && app.view.bottom_app_selection_region.contains(pos) {
         selection::clear_region(app, selection::RegionId::BottomApp);
     }
     match target {
-        // The console's wheel scrolls its log and may load older pages, which
-        // needs the client; the wizard tenant picker lives outside App.
+        // Debug console needs the client; onboarding tenant picker lives outside App.
         MouseTarget::DebugConsole | MouseTarget::OnboardingTenantList => return false,
         MouseTarget::Transcript | MouseTarget::JumpToBottom | MouseTarget::StickyPrompt => {
             scroll_chat(app, up, MOUSE_SCROLL_STEP)
@@ -378,12 +385,23 @@ fn handle_wheel(app: &mut App, event: MouseEvent) -> bool {
         MouseTarget::Completion => completion_manager::wheel(app, !up, MOUSE_SCROLL_STEP as usize),
         MouseTarget::ThemePicker => theme_picker::navigate(app, !up),
         MouseTarget::ModelPicker => model_picker::navigate(app, !up),
+        MouseTarget::OrgPicker => crate::org_picker::wheel(app, !up),
         MouseTarget::ThinkingPicker => thinking_picker::navigate(app, !up),
         MouseTarget::ModePicker => crate::mode_picker::navigate(app, !up),
         MouseTarget::LogLevelPicker => log_level_picker::navigate(app, !up),
         MouseTarget::ArtifactsModal => crate::artifacts_modal::navigate(app, !up),
         MouseTarget::Loops => crate::loops::navigate(app, !up),
         MouseTarget::LoopsDetails => app.loops.details.scroll_by(!up, MOUSE_SCROLL_STEP as usize),
+        MouseTarget::Scratchpad => crate::scratchpad::navigate(app, !up),
+        MouseTarget::ScratchpadNote => {
+            if let Some(reader) = app.scratchpad.reader.as_mut() {
+                reader.pane.scroll_by(!up, MOUSE_SCROLL_STEP as usize);
+            }
+        }
+        MouseTarget::ConfigDetails => app
+            .config_screen
+            .details
+            .scroll_by(!up, MOUSE_SCROLL_STEP as usize),
         MouseTarget::GoalConfirm => crate::goal::step(app, !up),
         MouseTarget::SessionsPage | MouseTarget::SessionsPreview => {
             crate::sessions_page::mouse::wheel(app, event, !up)
@@ -391,10 +409,14 @@ fn handle_wheel(app: &mut App, event: MouseEvent) -> bool {
         MouseTarget::Mcp
         | MouseTarget::Skills
         | MouseTarget::Config
+        | MouseTarget::ConfigGroups
+        | MouseTarget::ConfigTargets
         | MouseTarget::SubagentList
         | MouseTarget::TasksPanel
         | MouseTarget::TranscriptSearch
-        | MouseTarget::Question => {
+        | MouseTarget::Question
+        | MouseTarget::McpOAuth
+        | MouseTarget::ConnectorAuth => {
             if let Some(list) = option_list(app, target) {
                 list.wheel(!up, MOUSE_SCROLL_STEP as usize);
             }
@@ -407,7 +429,9 @@ fn handle_wheel(app: &mut App, event: MouseEvent) -> bool {
         }
         MouseTarget::ReleaseNotes => crate::release_notes::wheel(app, !up),
         MouseTarget::ProxySetup => app.proxy_setup.wheel(up, MOUSE_SCROLL_STEP as usize),
-        MouseTarget::ConfigEditor => crate::config_edit::wheel(app, if up { -1 } else { 1 }),
+        MouseTarget::ConfigEditor | MouseTarget::ConfigInput => {
+            crate::config_edit::wheel(app, if up { -1 } else { 1 })
+        }
         MouseTarget::Trust => crate::trust_folders::wheel(app, up),
         MouseTarget::TodoSidebar => {
             let scroll = &mut app.todo_sidebar.scroll;
@@ -429,8 +453,7 @@ fn handle_wheel(app: &mut App, event: MouseEvent) -> bool {
         | MouseTarget::BottomApp
         | MouseTarget::LoopsForm
         | MouseTarget::HooksForm
-        | MouseTarget::McpOAuth
-        | MouseTarget::ConnectorAuth
+        | MouseTarget::OidcRecovery
         | MouseTarget::BottomBar
         | MouseTarget::Onboarding
         | MouseTarget::OnboardingThemeList
@@ -459,6 +482,7 @@ pub fn scroll_chat(app: &mut App, up: bool, step: u16) {
     } else {
         app.view.scroll_target = app.view.scroll_target.saturating_sub(step);
         app.view.top_pin = None;
+        crate::rewind::cancel_older(app);
     }
 }
 

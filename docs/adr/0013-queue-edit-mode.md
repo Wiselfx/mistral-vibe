@@ -52,28 +52,28 @@ history entries Up would recall first are those queued prompts, and editing a
 recalled copy would enqueue a duplicate. Ctrl+R still searches the whole
 history.
 
-## Merged delivery
+## Delivery
 
-The CLI keeps at most one app-server queue item for everything queued during a
-single generation. The first prompt enqueued while busy creates the item; each
-later prompt is folded into it with `app_server/session/turn/queue/replace`, so
-the server promotes one already-merged turn and the agent receives every queued
-prompt together. This restores the pre-turn-queue "send them all at once"
-behaviour without changing the server queue, which still promotes one item at a
-time — the desktop app keeps turn-by-turn delivery.
+Each prompt queued while busy is its own app-server queue item, enqueued with
+`session/turn/enqueue`. The server promotes them one at a
+time, so the agent receives each queued prompt as its own turn, like in the
+desktop app. Edit and remove act on the selected prompt's item only.
 
-Each queued prompt still has its own transcript entry, so queue selection can
-navigate, edit, and remove prompts individually; edit and remove re-`replace`
-the merged item with the remaining prompts. Removing the prompt whose ID keys
-the merged item hands that ID to the oldest remaining prompt first, since the
-server echoes the merged entry under it. On resume the merged item is one
-combined user history entry, so a resumed queue shows the prompts as a single
-combined message.
+The CLI sends the next prompt only once the previous enqueue answered, so the
+server queues prompts in the order the CLI shows them. Each send first runs
+`workspace/prompt/prepare`, whose duration depends on the prompt's mentions and
+images, then `session/turn/enqueue`: sent together, a plain prompt could reach
+the server before a slower one typed earlier. A prompt still waiting
+its turn is unsent: removing it is local, and a session handoff carries it to
+the new session like any unsent prompt. A prompt removed before its enqueue answer
+lands is never restored from a queue update, and is removed with
+`session/turn/queue/remove` once the server accepts it. If the server already
+promoted it by then, the removal fails and the prompt runs.
 
-## Steering the merged queue
+## Steering the queue
 
-While an active turn is running, empty Enter or Ctrl+Enter sends the merged
-queued block into that turn as steering. Empty Enter on a paused queue resumes
+While an active turn is running, empty Enter or Ctrl+Enter sends the oldest
+queued prompt into that turn as steering. Empty Enter on a paused queue resumes
 normal queue delivery instead.
 
 For Unified Harness sessions, `QueueController` calls
@@ -94,6 +94,31 @@ settle, and edit or remove actions cannot overtake it. If the connection drops,
 the next authoritative session snapshot resolves whether the message entered
 history, remained queued, or started through normal promotion. The client never
 re-enqueues an uncertain request.
+
+## Server-owned queue and busy state
+
+Every `turn/queueUpdated` and session snapshot is authoritative: a prompt the
+server no longer holds leaves the local queue and the transcript. The one
+exception is the head a `turn/queueUpdated` takes off an unpaused queue to
+start it while no turn runs: it stays shown until `turn/started` or
+`turn/completed` names it, and any other turn start means it was removed. A
+snapshot is the whole picture, so it never leaves a prompt being promoted: its
+`turns[].queueItemId` tells a prompt that ran during a disconnect from a
+removed one, and both leave the queue.
+
+Resuming a held queue shows the loader at once, since the server starts its
+head next; a refused `session/turn/queue/resume` holds the queue again and
+says why.
+
+The loader runs while a turn runs or while the server will start a queued
+prompt on its own: one is being promoted, or the sent head waits on no pause,
+edit hold, or interrupt. A completed turn followed by a queued one therefore
+never flickers idle, and its completion notice waits until the client lands
+idle.
+
+Escape before the server started the work interrupts exactly that work's
+turn, named by its queue item ID (or `/retry`'s pending start), whenever it
+starts; another turn starting settles the interrupt without touching it.
 
 ## State ownership
 
@@ -153,6 +178,8 @@ persistent input history with temporary app-server queue entries.
 - Re-prepare edited prompts so file mentions and images match the new text.
 - Resolve edits and removals by transcript entry ID immediately before sending
   the app-server request.
+- Apply every queue snapshot as authoritative; derive busy and idle from the
+  server's turns and queue, never from a timer or a guess.
 - Keep queued entries pinned until the matching steering history entry arrives;
   do not infer steering from assistant output or subagent completion.
 - Reconcile an uncertain queued-steer request from the session snapshot; never

@@ -1217,6 +1217,79 @@ class TestApiKeySignOutClearsAuthMechanism:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("flag_value", ["1", "0"])
+    async def test_api_key_sign_out_with_skip_keyring_sign_out_escapes_broken_keyring_and_clears_working_keyring(
+        self, monkeypatch: pytest.MonkeyPatch, config_dir: Path, flag_value: str
+    ) -> None:
+        import time
+
+        import keyring
+
+        from tests.stubs.fake_keyring import FakeKeyring
+        from vibe.setup.auth._oidc_credentials import clear_oidc_token_cache
+        from vibe.utils.keyring import (
+            SKIP_KEYRING_SIGN_OUT_ENV_VAR,
+            set_api_key_in_keyring,
+        )
+
+        monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", flag_value)
+        monkeypatch.delenv("VIBE_TEST_DISABLE_KEYRING", raising=False)
+        monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
+        monkeypatch.setenv(SKIP_KEYRING_SIGN_OUT_ENV_VAR, "1")
+
+        config = OidcConfig.from_env(require_flag=False)
+        stored_bundle = OidcTokens(
+            issuer=config.issuer,
+            client_id=config.client_id,
+            audience=config.audience,
+            subject="dormant-user",
+            access_token=SecretStr("access"),
+            refresh_token=None,
+            id_token=SecretStr("id-token"),
+            expires_at=time.time() + 3600,
+        ).model_dump_json()
+
+        # 1. Broken keyring: API-key sign-out clears .env and auth_mechanism.json.
+        (config_dir / ".env").write_text("MISTRAL_API_KEY=legacy-key\n")
+        write_persisted_auth_mechanism(AuthMechanism.API_KEY)
+        broken_backend = FakeKeyring(error=KeyringError("keychain unavailable"))
+        keyring.set_keyring(broken_backend)
+        clear_oidc_token_cache()
+
+        agent = VibeAcpAgent(oidc_poll_interval=0)
+        client = FakeClient()
+        agent.on_connect(client)
+        client.on_connect(agent)
+        try:
+            await agent.ext_method("auth/signOut", {})
+            assert not AUTH_MECHANISM_FILE.path.exists()
+            assert "MISTRAL_API_KEY" not in (config_dir / ".env").read_text()
+        finally:
+            await agent.close()
+
+        # 2. Working keyring: VIBE_SKIP_KEYRING_SIGN_OUT=1 still deletes both
+        #    the keyring API key and the dormant keyring OIDC bundle.
+        working_backend = FakeKeyring()
+        keyring.set_keyring(working_backend)
+        set_api_key_in_keyring("MISTRAL_API_KEY", "sk-keyring")
+        working_backend.store[("ai.mistral.vibe.oidc", "cli-oidc:v1:tokens")] = (
+            stored_bundle
+        )
+        write_persisted_auth_mechanism(AuthMechanism.API_KEY)
+        clear_oidc_token_cache()
+
+        agent2 = VibeAcpAgent(oidc_poll_interval=0)
+        client2 = FakeClient()
+        agent2.on_connect(client2)
+        client2.on_connect(agent2)
+        try:
+            await agent2.ext_method("auth/signOut", {})
+            assert not AUTH_MECHANISM_FILE.path.exists()
+            assert working_backend.store == {}
+        finally:
+            await agent2.close()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("flag_value", ["1", "0"])
     @pytest.mark.parametrize(
         "mismatch",
         [
@@ -1713,6 +1786,7 @@ async def test_sign_in_and_sign_out_rebind_credentials_in_place_through_app_serv
         authorization_url=AUTHORIZATION_URL,
         status="completed",
         detail=None,
+        storage_notice=None,
     )
     received_starts: list[tuple[str | None, bool]] = []
 
@@ -2352,6 +2426,7 @@ async def test_delegated_auto_fallback_to_browser_and_non_delegated_browser_flow
         expires_in=None,
         status="waiting",
         detail=None,
+        storage_notice=None,
     )
     poll_count = 0
 
@@ -2613,3 +2688,66 @@ async def test_acp_expired_oidc_with_ignore_shell_api_key_does_not_fall_back_to_
     assert status["authenticated"] is False
     assert status["authState"] == AuthStateKind.SIGNED_OUT.value
     assert status["signOutAvailable"] is False
+
+
+@pytest.mark.asyncio
+async def test_delegated_browser_fallback_forwards_fallback_reason_in_meta(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When browser sign-in falls back to device code on ``callback_bind_error``,
+    ``browser-auth-delegated`` forwards ``fallbackReason='callback_bind_error'``.
+    """
+    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "1")
+    monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
+
+    attempt = SimpleNamespace(
+        attempt_id="fallback-bind-attempt",
+        flow="device",
+        flow_fallback="browser_to_device",
+        flow_fallback_reason="callback_bind_error",
+        authorization_url=None,
+        verification_uri="https://auth.mistral.ai/device",
+        verification_uri_complete="https://auth.mistral.ai/device?user_code=WDJB-MJHT",
+        user_code="WDJB-MJHT",
+        expires_in=600,
+        status="waiting",
+        detail=None,
+    )
+
+    async def _start(
+        *, flow: str | None = None, delegated: bool = False
+    ) -> SimpleNamespace:
+        return attempt
+
+    def _poll(attempt_id: str) -> SimpleNamespace:
+        assert attempt_id == "fallback-bind-attempt"
+        return attempt
+
+    fake_service = SimpleNamespace(
+        start=_start,
+        poll=_poll,
+        cancel=AsyncMock(),
+        probe=AsyncMock(),
+        clear=AsyncMock(),
+        on_attempt_started=None,
+        on_attempt_done=None,
+        on_credentials_changed=None,
+    )
+    monkeypatch.setattr(
+        OidcService, "from_env", lambda *, require_flag=True: fake_service
+    )
+
+    agent = VibeAcpAgent(browser_opener=RecordingBrowser(), oidc_poll_interval=0)
+    client = FakeClient()
+    agent.on_connect(client)
+    client.on_connect(agent)
+    try:
+        start_resp = await agent.authenticate("browser-auth-delegated", action="start")
+        assert start_resp is not None and start_resp.field_meta is not None
+        meta = start_resp.field_meta["browser-auth-delegated"]
+        assert meta["flow"] == "device"
+        assert meta["userCode"] == "WDJB-MJHT"
+        assert meta["verificationUri"] == "https://auth.mistral.ai/device"
+        assert meta["fallbackReason"] == "callback_bind_error"
+    finally:
+        await agent.close()

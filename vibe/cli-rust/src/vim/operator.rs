@@ -1,97 +1,264 @@
-//! The second key of a Normal-mode operator (`d`, `c`), prefix (`g`) or character command (`r`).
+//! The second key of a Normal-mode operator (`d`, `c`, `y`), prefix (`g`) or character command (`r`, `f`...).
+
+mod lines;
 
 use super::edit::past_mention;
+use super::find::{self, Find};
 use super::motion::{
-    first_non_blank, last_char, next_word_start, prev_word_start, right, word_end, word_end_here,
+    down, first_non_blank_caret, left, left_on_line, line_start, next_word_start, prev_word_start,
+    repeat, right, right_on_line, word_end, word_end_here,
 };
+use super::plan::Land;
 use super::{insert, Plan, Vim};
 use crate::app::ChatInput;
 use crate::utils::input_edit::line_bounds;
+pub(super) use lines::{change_lines, delete_lines, lines, whole_lines};
+use lines::{toward_indent, yank};
+
+/// The motion Backspace stands for after `d`, `c` or `y`.
+pub(super) const BACKSPACE: char = '\u{8}';
 
 /// A Normal-mode command waiting for its next key.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Pending {
-    /// Motion-taking operator (`d`, `c`) or prefix (`g`).
+    /// A count, typed before its command.
+    Count,
+    /// Motion-taking operator (`d`, `c`, `y`) or prefix (`g`).
     Operator(char),
-    /// Literal-character command (`r`, and future `f`/`F`/`t`/`T`).
+    /// Literal-character command (`r`).
     Char(char),
+    /// `f`, `F`, `t` or `T` waiting for the character it finds, after the operator (`d`, `c`, `y`) it moves for.
+    Find(Option<char>, char),
+    /// Text object prefix `i` (false) or `a` (true) after `d`, `c`, `y`, or in Visual mode (`v`).
+    Object(char, bool),
 }
 
-/// A Normal-mode command waiting for a literal character (`r`).
-pub(super) fn char_command(cmd: char, c: char, chat: &ChatInput) -> Plan {
+/// A Normal-mode command waiting for a literal character: `r` replaces `count` characters, or fails without them.
+pub(super) fn char_command(cmd: char, c: char, chat: &ChatInput, count: Option<usize>) -> Plan {
     let (input, cursor) = (chat.input.as_str(), chat.cursor);
     let end = line_bounds(input, cursor).1;
-    match cmd {
-        'r' if cursor < end => Plan::replace(cursor, right(input, cursor), c),
-        _ => Plan::default(),
+    let n = count.unwrap_or(1);
+    let mut to = cursor;
+    for _ in 0..n {
+        if cmd != 'r' || to >= end {
+            return Plan::default();
+        }
+        to = right(input, to);
     }
+    Plan::edit(cursor, to, c.to_string().repeat(n), Land::Last)
 }
 
-/// The second key of `d`, `c` or `g`; anything unbound cancels the operator.
-pub(super) fn operator(vim: &mut Vim, op: char, motion: char, chat: &ChatInput) -> Plan {
-    let (input, cursor) = (chat.input.as_str(), chat.cursor);
-    let (start, end) = line_bounds(input, cursor);
-    let span = match (op, motion) {
-        ('g', 'g') => return Plan::caret(first_non_blank(input, 0)),
-        ('d', 'd') => return delete_line(input, start, end),
-        ('c', 'c') => (start, end),
-        // `cw` on a word changes to its end; on a blank it acts like `dw`.
-        ('c' | 'd', 'w') => match word_end_here(input, cursor).filter(|_| op == 'c') {
-            Some(last) => (cursor, right(input, last)),
-            // `dw` on an empty line deletes its newline; a mention goes whole, within the line.
-            None => {
-                let to = end + usize::from(op == 'd' && start == end);
-                let to = next_word_start(input, cursor).min(to);
-                (cursor, past_mention(chat, 'w', to).min(end.max(to)))
-            }
-        },
-        ('c' | 'd', 'e') => (cursor, right(input, word_end(input, cursor))),
-        ('c' | 'd', 'b') => {
-            let from = prev_word_start(input, cursor);
-            match cursor == start && from < start {
-                false => (from, cursor),
-                // From a line start, vim stops at the previous line's end, or takes whole lines from a first non-blank.
-                true if from <= first_non_blank(input, from) => {
-                    (line_bounds(input, from).0, start - usize::from(op == 'c'))
-                }
-                true => (from, start - 1),
+/// The second key of `d`, `c`, `y` or `g`, moved `count` times; anything unbound cancels the operator, and so does a motion that fails.
+pub(super) fn operator(
+    vim: &mut Vim,
+    op: char,
+    motion: char,
+    chat: &ChatInput,
+    count: Option<usize>,
+) -> Plan {
+    let input = chat.input.as_str();
+    let n = count.unwrap_or(1);
+    match (op, motion) {
+        ('g', 'g') => return Plan::caret(first_non_blank_caret(input, line_start(input, n))),
+        ('d', 'd') | ('c', 'c') | ('y', 'y') => return lines(vim, op, chat, n),
+        ('c' | 'd' | 'y', 'f' | 'F' | 't' | 'T') => {
+            vim.pending = Some(Pending::Find(Some(op), motion));
+            vim.op_count = count;
+            return Plan::default();
+        }
+        ('c' | 'd' | 'y', ';' | ',') => {
+            return match vim.find {
+                Some(last) => found(vim, op, chat, last.again(motion == ','), n, true),
+                None => Plan::default(),
             }
         }
-        ('c' | 'd', '0') => (start, cursor),
-        // On a blank line `^` is its last blank.
-        ('c' | 'd', '^') => (
-            first_non_blank(input, cursor).min(last_char(input, cursor)),
-            cursor,
-        ),
-        ('c' | 'd', '$') => (cursor, end),
+        ('c' | 'd' | 'y', _) => {}
         _ => return Plan::default(),
+    }
+    // `b` fails from the text start, which a counted `b` reaches early only by stopping on an empty first
+    // line; the caret stays there.
+    let stuck = match input.is_empty() || input.starts_with('\n') {
+        true => repeat(n - 1, chat.cursor, |at| prev_word_start(input, at)),
+        false => chat.cursor,
     };
-    match op {
-        // An empty change still moves to its start, as `cb` onto an empty line does.
-        'c' => insert(
-            vim,
-            Plan {
-                caret: Some(span.0),
-                ..Plan::delete(span.0, span.1)
-            },
-        ),
-        _ => Plan::delete(span.0, span.1),
+    if motion == 'b' && stuck == 0 {
+        return Plan::caret(0);
+    }
+    let starts_line = |at: usize| line_bounds(input, at).0 == at;
+    match span(op, motion, chat, n) {
+        // From a line start, `d`/`c` Backspace across lines still taking characters registers whole lines, as in Vim.
+        Some((from, to, false))
+            if motion == BACKSPACE && from < to && starts_line(from) && starts_line(to) =>
+        {
+            let plan = range(vim, op, from, to, false, input);
+            match plan.register {
+                Some((from, to, false)) => Plan {
+                    register: Some((from, to - 1, true)),
+                    ..plan
+                },
+                _ => plan,
+            }
+        }
+        Some((from, to, exclusive)) => range(vim, op, from, to, exclusive, input),
+        None => Plan::default(),
     }
 }
 
-/// `dd`: the caret's line and one newline, leaving the caret on the next line's first non-blank.
-fn delete_line(input: &str, start: usize, end: usize) -> Plan {
-    let (from, to, after) = match end < input.len() {
-        true => (
-            start,
-            end + 1,
-            first_non_blank(input, end + 1) - (end + 1 - start),
-        ),
-        false if start > 0 => (start - 1, end, first_non_blank(input, start - 1)),
-        false => (start, end, start),
+/// `op` over what `find` moves across `n` times: through its target forward, up to the caret backward. A find
+/// that fails cancels the operator.
+pub(super) fn found(
+    vim: &mut Vim,
+    op: char,
+    chat: &ChatInput,
+    find: Find,
+    n: usize,
+    again: bool,
+) -> Plan {
+    let (input, cursor) = (chat.input.as_str(), chat.cursor);
+    let Some(at) = find::target(input, cursor, find, n, again) else {
+        return Plan::default();
     };
-    Plan {
-        after: Some(after),
-        ..Plan::delete(from, to)
+    let (from, to) = match find.forward {
+        true => (cursor, right(input, at)),
+        false => (at, cursor),
+    };
+    let (from, to) = chat.mentions.widen(from, to);
+    range(vim, op, from, to, !find.forward, input)
+}
+
+/// `op` (`d`, `c` or `y`) over `from..to`, after Vim's exclusive and linewise adjustments.
+pub(super) fn range(
+    vim: &mut Vim,
+    op: char,
+    from: usize,
+    to: usize,
+    exclusive: bool,
+    input: &str,
+) -> Plan {
+    let (from, to, lines) = adjust(input, op, from, to, exclusive);
+    if op != 'y' {
+        vim.repeat.ran();
     }
+    // After `adjust` a span never ends at the start of a later line, so `to` is on its last line.
+    let line_span = || (line_bounds(input, from).0, line_bounds(input, to).1);
+    match (op, lines) {
+        ('y', true) => {
+            let (start, end) = line_span();
+            yank(start, end, true, Some(from))
+        }
+        // A yank leaves the caret at the start of what it took.
+        ('y', false) => yank(from, to, false, Some(from)),
+        ('d', true) => {
+            let (start, end) = line_span();
+            toward_indent(input, from, delete_lines(input, start, end))
+        }
+        (_, true) => {
+            let (start, end) = line_span();
+            change_lines(vim, input, from, start, end)
+        }
+        // An inclusive change on an empty line still empties the register.
+        ('c', false) => insert(
+            vim,
+            Plan {
+                caret: Some(from),
+                register: (from != to || !exclusive).then_some((from, to, false)),
+                ..Plan::delete(from, to)
+            },
+        ),
+        // A delete that takes nothing still moves the caret to where it starts.
+        _ if from == to => Plan::caret(from),
+        _ => Plan::delete(from, to),
+    }
+}
+
+/// The byte range `op` takes with `motion` moved `n` times, and whether the motion is exclusive; `None` when unbound or failing.
+fn span(op: char, motion: char, chat: &ChatInput, n: usize) -> Option<(usize, usize, bool)> {
+    let (input, cursor) = (chat.input.as_str(), chat.cursor);
+    let start = line_bounds(input, cursor).0;
+    let word = |at: usize, end: usize| past_mention(chat, 'w', next_word_start(input, at).min(end));
+    Some(match motion {
+        // `cw` on a word changes to the end of its `n`th word, like `ce`; on a blank it acts like `dw`.
+        'w' => match word_end_here(input, cursor).filter(|_| op == 'c') {
+            Some(last) => {
+                let last = repeat(n - 1, last, |at| word_end(input, at));
+                (cursor, right(input, last), false)
+            }
+            None => {
+                // The last word stops at its line's end; from an empty line it takes the line break.
+                let at = repeat(n - 1, cursor, |at| word(at, input.len()));
+                match line_bounds(input, at) {
+                    (start, end) if start == end && end < input.len() => (cursor, end + 1, true),
+                    (_, end) => (cursor, word(at, end).min(end), true),
+                }
+            }
+        },
+        'e' => {
+            let last = repeat(n, cursor, |at| word_end(input, at));
+            (cursor, right(input, last), false)
+        }
+        'b' => (
+            repeat(n, cursor, |at| prev_word_start(input, at)),
+            cursor,
+            true,
+        ),
+        '0' => (start, cursor, true),
+        '^' => {
+            let to = first_non_blank_caret(input, cursor);
+            (cursor.min(to), cursor.max(to), true)
+        }
+        '$' => (
+            cursor,
+            line_bounds(input, down(input, cursor, n - 1)?).1,
+            false,
+        ),
+        // `l` may take the line's last character; with nothing to take, the operator still runs, as in Vim.
+        'l' => (cursor, right_on_line(input, cursor, n), true),
+        'h' => (left_on_line(input, cursor, n), cursor, true),
+        BACKSPACE => back_across_lines(op, input, cursor, n),
+        _ => return None,
+    })
+}
+
+/// `n` Backspaces back from `cursor`: across a line start `d`/`c` take the break, `y` lands on the char before.
+fn back_across_lines(op: char, input: &str, cursor: usize, n: usize) -> (usize, usize, bool) {
+    let (mut at, mut crossed) = (cursor, false);
+    for _ in 0..n {
+        if at == 0 {
+            break;
+        }
+        let prev = left(input, at);
+        // Vim treats only a break after a non-empty line as one to join.
+        let joins = input[prev..].starts_with('\n') && prev > 0 && !input[..prev].ends_with('\n');
+        crossed |= joins;
+        at = match joins && op == 'y' {
+            true => left(input, prev),
+            false => prev,
+        };
+    }
+    (at, cursor, !(crossed && op != 'y'))
+}
+
+/// Vim's operator rules: an exclusive span ending at a line start ends on the line before, and takes
+/// whole lines when it starts in its line's indent; `d` across lines takes whole lines when only blanks
+/// surround it.
+fn adjust(input: &str, op: char, from: usize, to: usize, exclusive: bool) -> (usize, usize, bool) {
+    let in_indent = input[line_bounds(input, from).0..from]
+        .chars()
+        .all(char::is_whitespace);
+    let spans_lines = |to: usize| input[from..to].contains('\n');
+    let mut to = to;
+    if exclusive && spans_lines(to) && line_bounds(input, to).0 == to {
+        to -= 1;
+        if in_indent {
+            return (from, to, true);
+        }
+    }
+    let blank_after = input[to..line_bounds(input, to).1]
+        .chars()
+        .all(char::is_whitespace);
+    (
+        from,
+        to,
+        op == 'd' && spans_lines(to) && blank_after && in_indent,
+    )
 }

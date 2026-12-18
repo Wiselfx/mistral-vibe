@@ -125,8 +125,8 @@ def with_grant_scope(
     no approval of their own. Writes, "always" answers, and prompts without the
     classifier behind them keep the exact path. A smart prompt that reaches a
     credential store, or any prompt naming a secret-bearing file, is answered
-    for this call only; a command that may read secret files it never names is
-    never kept for good.
+    for this call only; a command that may read secret files it never names, or
+    an edit with nothing to scope it to, is never kept for good.
     """
     widens = _widens(detail)
     required = detail.required_permissions
@@ -147,6 +147,7 @@ def with_grant_scope(
     ) and not required
     if (
         detail.gate is ApprovalGate.UNKNOWN
+        or detail.outside_default_scope is True
         or unscoped_call_scoped
         or has_secret
         or touches_creds
@@ -160,7 +161,11 @@ def with_grant_scope(
             if choice is not ApprovalDecisionType.APPROVE_PERMANENTLY
         ]
     unscoped_shell = detail.effect.tool_name in _SHELL_TOOLS and not required
-    if any(_unpersistable_command(permission) for permission in required) or (
+    # Saved, an unscoped edit grant would be accept-edits in every project.
+    never_saved = grants_every_workspace_edit(detail.effect.tool_name, required) or any(
+        _unpersistable_command(permission) for permission in required
+    )
+    if never_saved or (
         smart
         and (
             _exact_call_only(detail)
@@ -174,7 +179,11 @@ def with_grant_scope(
             for choice in choices
             if choice is not ApprovalDecisionType.APPROVE_PERMANENTLY
         ]
-    path_scope_choices = [] if widens else available_path_scopes(required)
+    path_scope_choices = (
+        []
+        if widens or detail.outside_default_scope is True
+        else available_path_scopes(required)
+    )
     scoped = detail.model_copy(
         update={
             "required_permissions": required,
@@ -554,6 +563,13 @@ def exact_call_scopes(
             )
         ]
     return [GrantScope(kind=GrantScopeKind.TOOL)]
+
+
+def grants_every_workspace_edit(
+    tool_name: str, granted: Sequence[RequiredPermission]
+) -> bool:
+    """Whether a grant covers every workspace edit: saved, it is accept-edits."""
+    return tool_name in _EDIT_TOOLS and not granted
 
 
 def tool_grant_kind(tool_name: str) -> GrantScopeKind:

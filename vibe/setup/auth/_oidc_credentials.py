@@ -1,25 +1,29 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 from collections.abc import AsyncIterator, Callable, Iterator
 from contextlib import AbstractContextManager, asynccontextmanager, contextmanager
+from dataclasses import dataclass
 from functools import partial
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
+import sys
 import tempfile
 import threading
 from threading import RLock
 import time
-from typing import Literal, cast
+from typing import Literal, NamedTuple, cast
 
-from keyring.errors import KeyringError, PasswordDeleteError
+from keyring.errors import KeyringError, KeyringLocked, PasswordDeleteError
 from pydantic import BaseModel, ConfigDict, SecretStr, ValidationError, field_serializer
 
 from vibe.core.paths import OIDC_SEALED_TOKENS_FILE, OIDC_TOKENS_FILE
 from vibe.observability.logging import logger
-from vibe.setup.auth._oidc_config import OidcConfig
+from vibe.setup.auth._oidc_config import OidcConfig, is_ssh_session
 from vibe.setup.auth._oidc_key import (
     KEYRING_SERVICE as _KEYRING_SERVICE,
     forget_cached_encryption_key,
@@ -28,15 +32,26 @@ from vibe.setup.auth._oidc_key import (
 )
 from vibe.utils.api_keys import process_keyring_reads
 from vibe.utils.file_lock import exclusive_file_lock
-from vibe.utils.io import ensure_private_dir
+from vibe.utils.io import atomic_write_bytes, ensure_private_dir
 from vibe.utils.keyring import (
     READ_FAILURE_TTL_SECONDS,
+    SKIP_KEYRING_SIGN_OUT_ENV_VAR,
+    KeyringErrorCategory,
+    classify_keyring_error,
     delete_keyring_secret,
+    format_keyring_manual_delete_hint,
+    is_keyring_sign_out_skipped,
     read_keyring_secret,
     write_keyring_secret,
 )
 from vibe.utils.platform import is_windows
+from vibe.utils.session_environment import (
+    SessionEnvironment,
+    current_session_environment,
+    using_session_environment,
+)
 from vibe.utils.token_store import (
+    TOKEN_STORE_ENV_VAR,
     FileTokenStore,
     InvalidTokenStoreFileError,
     LocalTokenStore,
@@ -57,15 +72,28 @@ _KEYRING_ENTRY = "cli-oidc:v1:tokens"
 _SEALED_ENTRY = "cli-oidc:v1:sealed-tokens"
 # Vibe 3.2.3 stored a bundle too large for Credential Manager here in plaintext.
 _OVERFLOW_ENTRY = f"{_KEYRING_ENTRY}:overflow"
+# On Linux and on macOS over SSH in auto mode, runtime keyring failures fall
+# back to the file store under a dedicated entry key so explicit
+# ``VIBE_TOKEN_STORE=file`` reads ignore auto-mode fallback bundles and
+# keyring-recovery cleanup never deletes an explicit file-mode entry.
+_FALLBACK_ENTRY = f"{_KEYRING_ENTRY}:fallback"
+_LINUX_FALLBACK_ENTRY = _FALLBACK_ENTRY
+_OIDC_FILE_ENTRIES = (_KEYRING_ENTRY, _FALLBACK_ENTRY, _OVERFLOW_ENTRY)
+# Present on Windows while a legacy Credential Manager or 3.2.3 overflow
+# bundle may remain after sign-out started; blocks migration.
+_SIGN_OUT_PENDING_FILE_NAME = "oidc_tokens.sign_out_pending"
+_WINDOWS_USER_DIR_NAME = "MistralVibe"
 # The session's name among the keyring reads an app server's loop leaves to a
 # thread (``KeyringReads``): no environment variable takes it.
 _KEYRING_READS_NAME = f"{_KEYRING_SERVICE}:{_KEYRING_ENTRY}"
 _DISABLE_KEYRING_ENV_VAR = "VIBE_TEST_DISABLE_KEYRING"
 _CROSS_PROCESS_REFRESH_LOCK_TIMEOUT_SECONDS = 30.0
 _OIDC_LOCAL_STORE = LocalTokenStore(
-    "oidc", lambda: OIDC_TOKENS_FILE.path, single_entry=True
+    "oidc", lambda: OIDC_TOKENS_FILE.path, recover_corrupt_on_write=True
 )
 _legacy_keyring_drop_warned = False
+_ssh_fallback_warn_lock = RLock()
+_ssh_fallback_warned = False
 _SEALED_STORE = FileTokenStore(lambda: OIDC_SEALED_TOKENS_FILE.path, single_entry=True)
 # One credential slot is shared by service instances and worker event loops.
 _slot_lock = RLock()
@@ -75,16 +103,22 @@ _slot_lock = RLock()
 # file lock or a slow OS keyring prompt.
 _generation_lock = RLock()
 _UNLOADED = object()
-type _CacheKey = tuple[TokenStoreKind, Path | None]
+type _CacheKey = tuple[TokenStoreKind, Path | None, bool]
 # Process-wide copy of the slot, so hot paths do not read storage each time:
 # the store it was read from, and what it held. One tuple, replaced whole, so
 # the app server's loop reads it without ``_slot_lock``, which a thread holds
 # while it waits on a locked Keychain.
 _slot: tuple[_CacheKey | None, OidcTokens | None | object] = (None, _UNLOADED)
+# Entry key in ``oidc_tokens.json`` that the cached ``TokenStoreKind.FILE``
+# session was read from (``_KEYRING_ENTRY`` or ``_LINUX_FALLBACK_ENTRY``), so
+# same-session mutations (``save_if_current``, ``save_tenant``,
+# ``clear_if_current``) preserve the ``:fallback`` marker when auto mode
+# resolves to the file store without a keyring backend.
+_slot_file_entry: str | None = None
 # When a read the loop left to a thread failed, and from which store: the loop
 # answers that failure until ``READ_FAILURE_TTL_SECONDS`` have passed, then
 # reads again. Worker threads and the CLI read again at once, as before.
-_failed_read: tuple[_CacheKey, float] | None = None
+_failed_read: tuple[_CacheKey, float, str] | None = None
 # Monotonic generation of in-process slot mutations (save, clear, take,
 # conditional refresh). Used by ``save_if_current`` to serialize writes.
 _slot_generation = 0
@@ -175,9 +209,257 @@ def _slot_file(kind: TokenStoreKind) -> FileTokenStore | None:
     return _SEALED_STORE if _seals_bundle(kind) else None
 
 
+def _linux_file_fallback_is_live(kind: TokenStoreKind) -> bool:
+    if not sys.platform.startswith("linux"):
+        return False
+    try:
+        return kind is TokenStoreKind.KEYRING and configured_token_store() is None
+    except TokenStoreError as exc:
+        raise OidcStorageError(str(exc)) from None
+
+
+def _macos_ssh_file_fallback_is_live(kind: TokenStoreKind) -> bool:
+    if sys.platform != "darwin" or kind is not TokenStoreKind.KEYRING:
+        return False
+    try:
+        configured = configured_token_store()
+    except TokenStoreError as exc:
+        raise OidcStorageError(str(exc)) from None
+    return configured is None and (is_ssh_session() or is_ssh_session(os.environ))
+
+
+def _auto_file_fallback_is_live(kind: TokenStoreKind) -> bool:
+    return _linux_file_fallback_is_live(kind) or _macos_ssh_file_fallback_is_live(kind)
+
+
+def _display_path(path: Path) -> str:
+    try:
+        rel = path.relative_to(Path.home())
+    except (ValueError, RuntimeError):
+        return str(path)
+    return f"~/{rel.as_posix()}"
+
+
+def _macos_ssh_fallback_notice(path: Path) -> str:
+    return (
+        "macOS Keychain is not available over SSH: tokens are stored in "
+        f"{_display_path(path)} (0600). Set {TOKEN_STORE_ENV_VAR}=keyring "
+        "to refuse this, or memory to keep them in memory only."
+    )
+
+
+def _warn_macos_ssh_file_fallback_once(path: Path) -> None:
+    global _ssh_fallback_warned
+    with _ssh_fallback_warn_lock:
+        if _ssh_fallback_warned:
+            return
+        _ssh_fallback_warned = True
+    logger.warning(
+        "macOS Keychain is unavailable over SSH; storing OIDC credentials in "
+        "%s (mode 0600). Set %s=keyring to require Keychain or %s=memory to "
+        "keep tokens in memory only.",
+        path,
+        TOKEN_STORE_ENV_VAR,
+        TOKEN_STORE_ENV_VAR,
+    )
+
+
+def reset_oidc_ssh_fallback_warning() -> None:
+    """Reset the once-per-process macOS SSH file-fallback warning flag (for tests)."""
+    global _ssh_fallback_warned
+    with _ssh_fallback_warn_lock:
+        _ssh_fallback_warned = False
+
+
+def _oidc_keyring_delete_hint() -> str:
+    return format_keyring_manual_delete_hint(
+        _KEYRING_SERVICE, platform=sys.platform, windows=is_windows()
+    )
+
+
+def _sign_out_override_hint() -> str:
+    return (
+        f"run once with {SKIP_KEYRING_SIGN_OUT_ENV_VAR}=1 to clear local files "
+        "when the keyring remains inaccessible; the keyring copy will not be "
+        "removed or revoked and will sign you back in once the keyring works "
+        f"again unless deleted in {_oidc_keyring_delete_hint()}"
+    )
+
+
+def _warn_skipped_keyring_sign_out(action: str) -> None:
+    logger.warning(
+        "%s during sign-out; continuing because %s is set. "
+        "The keyring copy was not removed or revoked and will sign you back "
+        "in once the keyring works again; delete it manually in %s.",
+        action,
+        SKIP_KEYRING_SIGN_OUT_ENV_VAR,
+        _oidc_keyring_delete_hint(),
+    )
+
+
+type _KeyringErrorContext = Literal["save", "read", "sign_out"]
+
+
+def _is_explicit_keyring_store() -> bool:
+    try:
+        return configured_token_store() is TokenStoreKind.KEYRING
+    except TokenStoreError:
+        return False
+
+
+def _keyring_error_message(base: str, *, context: _KeyringErrorContext) -> str:
+    """Append actionable macOS Keychain guidance on darwin; keep other OSes unchanged."""
+    if sys.platform != "darwin":
+        return base
+    unlock = "unlock it in Keychain Access or run 'security unlock-keychain' and retry"
+    if context == "sign_out":
+        return (
+            f"{base}: macOS Keychain is locked or unavailable (common over SSH); "
+            f"{unlock} (or {_sign_out_override_hint()})"
+        )
+    if _is_explicit_keyring_store():
+        return (
+            f"{base}: macOS Keychain is locked or unavailable "
+            f"(common over SSH; {TOKEN_STORE_ENV_VAR}=keyring); {unlock}"
+        )
+    reason = "macOS Keychain is locked or unavailable (common over SSH)"
+    if context == "save":
+        return (
+            f"{base}: {reason}; {unlock} "
+            f"(in the CLI, you can also set {TOKEN_STORE_ENV_VAR}=file to store "
+            "tokens in a 0600 file under $VIBE_HOME instead, or "
+            f"{TOKEN_STORE_ENV_VAR}=memory for the current process)"
+        )
+    return (
+        f"{base}: {reason}; {unlock} "
+        f"(or in the CLI, set {TOKEN_STORE_ENV_VAR}=file to store tokens in a "
+        "0600 file under $VIBE_HOME and sign in again)"
+    )
+
+
+def _keyring_sign_out_error_message(base: str, *, locked: bool) -> str:
+    if sys.platform == "darwin":
+        return _keyring_error_message(base, context="sign_out")
+    override_hint = _sign_out_override_hint()
+    if is_windows():
+        return (
+            f"{base}: unlock or check Windows Credential Manager, then sign out again "
+            f"(or {override_hint})"
+        )
+    if sys.platform.startswith("linux"):
+        if locked:
+            return (
+                f"{base}: the system keyring is locked "
+                "(unlock your system keyring, then sign out again; "
+                f"or {override_hint})"
+            )
+        return (
+            f"{base}: the system keyring is unavailable; "
+            "fix or restart your Secret Service (or log out and back in), "
+            f"then sign out again, or {override_hint}"
+        )
+    return (
+        f"{base}: check your system keyring, then sign out again (or {override_hint})"
+    )
+
+
+def _keyring_storage_error_message(
+    action: str,
+    target: str,
+    *,
+    locked: bool = False,
+    include_linux_remedy: bool = False,
+    for_sign_out: bool = False,
+) -> str:
+    base = f"Could not {action} OIDC credentials {target}"
+    if for_sign_out:
+        return _keyring_sign_out_error_message(base, locked=locked)
+    if sys.platform == "darwin":
+        context: _KeyringErrorContext = "save" if action == "save" else "read"
+        return _keyring_error_message(base, context=context)
+    explicit_keyring = _is_explicit_keyring_store()
+    is_linux = sys.platform.startswith("linux")
+    if is_linux and locked:
+        return (
+            f"{base}: the system keyring is locked "
+            f"(unlock your system keyring, or set {TOKEN_STORE_ENV_VAR}=file "
+            f"or {TOKEN_STORE_ENV_VAR}=memory to use an alternative token store)"
+        )
+    if explicit_keyring:
+        return (
+            f"{base} ({TOKEN_STORE_ENV_VAR}=keyring is set; set "
+            f"{TOKEN_STORE_ENV_VAR}=file or {TOKEN_STORE_ENV_VAR}=memory "
+            "to use an alternative token store)"
+        )
+    if is_linux and include_linux_remedy:
+        return (
+            f"{base}: the system keyring is unavailable "
+            f"(set {TOKEN_STORE_ENV_VAR}=file or {TOKEN_STORE_ENV_VAR}=memory "
+            "to use an alternative token store)"
+        )
+    return base
+
+
+_JWT_SEGMENT_COUNT = 3
+
+
+def _jwt_issued_at(token: str) -> float | None:
+    parts = token.split(".")
+    if len(parts) != _JWT_SEGMENT_COUNT or not parts[1]:
+        return None
+    padding = "=" * (-len(parts[1]) % 4)
+    try:
+        payload = json.loads(base64.urlsafe_b64decode(parts[1] + padding))
+    except (ValueError, TypeError):
+        return None
+    if not isinstance(payload, dict):
+        return None
+    iat = payload.get("iat")
+    if (
+        isinstance(iat, (int, float))
+        and not isinstance(iat, bool)
+        and math.isfinite(iat)
+    ):
+        return float(iat)
+    return None
+
+
+def _tokens_supersede(candidate: OidcTokens, baseline: OidcTokens) -> bool:
+    """Whether ``candidate`` is strictly newer than ``baseline``."""
+    candidate_iat = _jwt_issued_at(candidate.id_token.get_secret_value())
+    baseline_iat = _jwt_issued_at(baseline.id_token.get_secret_value())
+    if (
+        candidate_iat is not None
+        and baseline_iat is not None
+        and candidate_iat != baseline_iat
+    ):
+        return candidate_iat > baseline_iat
+    if candidate.expires_at != baseline.expires_at:
+        return candidate.expires_at > baseline.expires_at
+    return (
+        candidate.tenant is not None
+        and baseline.tenant is None
+        and baseline.model_copy(update={"tenant": candidate.tenant}) == candidate
+    )
+
+
+def _fallback_supersedes_keyring(
+    file_tokens: OidcTokens, keyring_tokens: OidcTokens
+) -> bool:
+    return _tokens_supersede(file_tokens, keyring_tokens)
+
+
 def _cache_key(kind: TokenStoreKind) -> _CacheKey:
+    try:
+        auto_mode = configured_token_store() is None
+    except TokenStoreError as exc:
+        raise OidcStorageError(str(exc)) from None
     slot_file = _slot_file(kind)
-    return (kind, slot_file.path if slot_file else None)
+    if slot_file is not None:
+        return (kind, slot_file.path, auto_mode)
+    if _auto_file_fallback_is_live(kind):
+        return (kind, _OIDC_LOCAL_STORE.file.path, True)
+    return (kind, None, False)
 
 
 @contextmanager
@@ -375,13 +657,43 @@ class OidcStorageError(Exception):
 
 
 class OidcSignOutIncompleteError(OidcStorageError):
-    """Sign-out took ``taken``, but a keyring bundle the next read would move in may remain."""
+    """Sign-out took ``taken``, but an unrevoked leftover bundle may remain."""
 
-    def __init__(self, taken: list[OidcTokens]) -> None:
+    def __init__(self, taken: list[OidcTokens], message: str | None = None) -> None:
         super().__init__(
-            "Could not remove old OIDC credentials from keyring; sign out again"
+            message
+            or (
+                "Could not remove old OIDC credentials from keyring; "
+                f"sign out again (or {_sign_out_override_hint()})"
+            )
         )
         self.taken = taken
+
+
+class _KeyringDeleteIncompleteError(OidcStorageError):
+    """Internal marker: part of sign-out cleanup ran, but keyring or fallback deletion/verification failed."""
+
+
+class _InvalidOidcFileError(OidcStorageError):
+    """File store JSON is corrupt rather than transiently unreadable."""
+
+
+class _LeftoverReadResult(NamedTuple):
+    leftovers: list[OidcTokens]
+    sealed_unread: bool = False
+    keyring_unread: bool = False
+    keyring_locked: bool = False
+    keyring_present: bool = False
+    overflow_unread: bool = False
+    overflow_present: bool = False
+
+
+class _MacosSshSlotState(NamedTuple):
+    current: OidcTokens | None
+    keyring_tokens: OidcTokens | None
+    keyring_error: OidcStorageError | None
+    fallback_tokens: OidcTokens | None
+    fallback_error: OidcStorageError | None
 
 
 class OidcKeyUnreadError(OidcStorageError):
@@ -395,6 +707,31 @@ class OidcSessionUnreadError(OidcStorageError):
     """On an app server's loop, the keyring has not answered for the CLI OIDC
     session yet: whether one is stored cannot be told, as when it cannot be read.
     """
+
+
+type OidcTokenStoreOutcome = Literal[
+    "keyring",
+    "sealed_file",
+    "file",
+    "linux_file_fallback",
+    "macos_ssh_file_fallback",
+    "memory",
+]
+type OidcFallbackReason = KeyringErrorCategory
+
+
+@dataclass(frozen=True, slots=True)
+class OidcSaveOutcome:
+    """Closed-vocabulary outcome of persisting OIDC tokens (no secrets or paths).
+
+    ``storage_notice`` is an optional user-facing message (never sent in
+    telemetry) when auto-mode storage falls back (e.g. macOS SSH Keychain
+    fallback).
+    """
+
+    token_store: OidcTokenStoreOutcome
+    fallback_reason: OidcFallbackReason | None = None
+    storage_notice: str | None = None
 
 
 class OidcCredentialStore:
@@ -423,22 +760,76 @@ class OidcCredentialStore:
         persistent store cannot be read (e.g. locked keyring, unavailable
         Secret Service, or unreadable/corrupt file store), so sign-out callers
         cannot mistake a read failure for an empty slot.
+
+        When ``VIBE_SKIP_KEYRING_SIGN_OUT`` is set, OS keyring reads are still
+        attempted first and only failed keyring reads are downgraded to
+        warnings so sign-out can still clear local files and persisted auth
+        state; local file-store errors still fail closed.
         """
         if _is_storage_disabled() and self._uses_backing_store():
             return False
+        skip_keyring_on_error = is_keyring_sign_out_skipped()
         with _slot_lock:
             if not self._uses_backing_store():
                 return self._reload() is not None
             kind, _is_fallback = _active_store_backend()
-            # Sign-out paths ask this: never move a bundle into the sealed file.
-            tokens = (
-                self._read_sealed(migrate=False)
-                if _seals_bundle(kind)
-                else self._reload()
+            # Sign-out paths ask this: never move a bundle into the sealed file,
+            # and never suggest VIBE_TOKEN_STORE=file on keyring read failure.
+            primary_read_failed = False
+            try:
+                tokens = (
+                    self._read_sealed(migrate=False)
+                    if _seals_bundle(kind)
+                    else self._reload()
+                )
+            except OidcSessionUnreadError:
+                raise
+            except OidcKeyUnreadError:
+                if not skip_keyring_on_error:
+                    raise
+                _warn_skipped_keyring_sign_out(
+                    "OS keyring failed while checking sealed OIDC credentials"
+                )
+                return True
+            except OidcStorageError as exc:
+                is_keyring_read_error = (
+                    kind is TokenStoreKind.KEYRING
+                    and not _seals_bundle(kind)
+                    and str(exc).startswith(
+                        "Could not read OIDC credentials from keyring"
+                    )
+                )
+                if not is_keyring_read_error:
+                    raise
+                if not skip_keyring_on_error:
+                    raise OidcStorageError(
+                        _keyring_sign_out_error_message(
+                            "Could not read OIDC credentials from keyring",
+                            locked=": the system keyring is locked" in str(exc),
+                        )
+                    ) from None
+                tokens = None
+                primary_read_failed = True
+            if tokens is not None:
+                return True
+            has_leftover = self._has_leftover_stored_session(
+                kind,
+                skip_keyring_on_error=skip_keyring_on_error,
+                check_fallback=primary_read_failed,
             )
-            return tokens is not None or self._has_leftover_stored_session(kind)
+            if primary_read_failed:
+                _warn_skipped_keyring_sign_out(
+                    "OS keyring failed while checking OIDC credentials"
+                )
+            return has_leftover
 
-    def _has_leftover_stored_session(self, primary_kind: TokenStoreKind) -> bool:
+    def _has_leftover_stored_session(
+        self,
+        primary_kind: TokenStoreKind,
+        *,
+        skip_keyring_on_error: bool = False,
+        check_fallback: bool = False,
+    ) -> bool:
         """Fail-closed check for any leftover OIDC entry in non-active stores,
         or a sealed bundle the keyring key no longer opens, so sign-out removes it.
         """
@@ -448,6 +839,8 @@ class OidcCredentialStore:
         ]
         if primary_kind is not TokenStoreKind.FILE:
             stores.append((_OIDC_LOCAL_STORE.file, _KEYRING_ENTRY))
+        if check_fallback or not _auto_file_fallback_is_live(primary_kind):
+            stores.append((_OIDC_LOCAL_STORE.file, _FALLBACK_ENTRY))
         for store, entry in stores:
             try:
                 raw_file = store.get(entry)
@@ -464,9 +857,29 @@ class OidcCredentialStore:
         if _has_leftover_keyring_slot(primary_kind):
             try:
                 raw_keyring = read_keyring_secret(_KEYRING_SERVICE, _KEYRING_ENTRY)
-            except (KeyringError, ImportError):
+            except KeyringLocked:
+                if skip_keyring_on_error:
+                    _warn_skipped_keyring_sign_out(
+                        "OS keyring failed while checking leftover OIDC credentials"
+                    )
+                    return False
                 raise OidcStorageError(
-                    "Could not read leftover OIDC credentials from keyring"
+                    _keyring_sign_out_error_message(
+                        "Could not read leftover OIDC credentials from keyring",
+                        locked=True,
+                    )
+                ) from None
+            except (KeyringError, ImportError):
+                if skip_keyring_on_error:
+                    _warn_skipped_keyring_sign_out(
+                        "OS keyring failed while checking leftover OIDC credentials"
+                    )
+                    return False
+                raise OidcStorageError(
+                    _keyring_sign_out_error_message(
+                        "Could not read leftover OIDC credentials from keyring",
+                        locked=False,
+                    )
                 ) from None
             if raw_keyring is not None:
                 return True
@@ -481,8 +894,8 @@ class OidcCredentialStore:
 
     async def save(
         self, tokens: OidcTokens, *, complete_on_cancel: bool = False
-    ) -> None:
-        await self._wait_for_worker(
+    ) -> OidcSaveOutcome | None:
+        return await self._wait_for_worker(
             asyncio.create_task(asyncio.to_thread(self._save_locked, tokens)),
             complete_on_cancel=complete_on_cancel,
         )
@@ -507,10 +920,10 @@ class OidcCredentialStore:
         *,
         expected: OidcTokens,
         expected_generation: int | None = None,
-    ) -> int | None:
+    ) -> tuple[int, OidcSaveOutcome | None] | None:
         """Persist ``tokens`` if ``expected`` (and ``expected_generation`` — a
-        slot generation) are still current; return the current session
-        generation at commit time, or ``None`` if rejected.
+        slot generation) are still current; return ``(session_generation,
+        outcome)`` at commit time, or ``None`` if rejected.
         """
         return await self._wait_for_worker(
             asyncio.create_task(
@@ -607,12 +1020,13 @@ class OidcCredentialStore:
         finally:
             await lock_cm.__aexit__(None, None, None)
 
-    def _save_locked(self, tokens: OidcTokens) -> None:
+    def _save_locked(self, tokens: OidcTokens) -> OidcSaveOutcome | None:
         if _is_storage_disabled() and self._uses_backing_store():
             raise OidcStorageError("OIDC credential storage is disabled")
         with _slot_mutex(cross_process=self._uses_backing_store()):
-            self._save(tokens)
+            outcome = self._save(tokens)
             _bump_session_generation_locked()
+            return outcome
 
     def _load_with_generation(self) -> tuple[OidcTokens | None, int]:
         with _slot_lock:
@@ -657,16 +1071,19 @@ class OidcCredentialStore:
     def save_tenant(
         self,
         tokens: OidcTokens,
-        tenant: OidcTenant,
+        tenant: OidcTenant | None,
         *,
         expected_generation: int | None = None,
+        expected_tenant: OidcTenant | None = None,
         bump_session_generation: bool = False,
     ) -> bool:
         """Record ``tenant`` on the stored session, if it is still ``tokens``'s
         session (and no in-process logout/login superseded
-        ``expected_generation`` — a session generation): a sign-out or another
-        sign-in is not overwritten, while a benign same-session token refresh
-        still allows recording the discovered tenant.
+        ``expected_generation`` — a session generation, and when
+        ``expected_tenant`` is given the stored tenant still matches it): a
+        sign-out, another sign-in, or a newer tenant chosen in another process
+        is not overwritten, while a benign same-session token refresh still
+        allows recording the discovered tenant.
 
         Set ``bump_session_generation=True`` for an explicit user tenant switch
         so in-process credential providers drop cached tenants and principals.
@@ -682,6 +1099,7 @@ class OidcCredentialStore:
             ):
                 return False
             current = self._reload()
+            file_entry = _slot_file_entry
             if current is None or not current.same_session(tokens):
                 return False
             if (
@@ -689,10 +1107,14 @@ class OidcCredentialStore:
                 and oidc_session_generation() != expected_generation
             ):
                 return False
+            if expected_tenant is not None and current.tenant != expected_tenant:
+                return False
             if current.tenant == tenant:
                 return True
             self._save_or_restore(
-                current.model_copy(update={"tenant": tenant}), previous=current
+                current.model_copy(update={"tenant": tenant}),
+                previous=current,
+                file_entry=file_entry,
             )
             if bump_session_generation:
                 _bump_session_generation_locked()
@@ -714,7 +1136,7 @@ class OidcCredentialStore:
         tokens: OidcTokens,
         expected: OidcTokens,
         expected_generation: int | None = None,
-    ) -> int | None:
+    ) -> tuple[int, OidcSaveOutcome | None] | None:
         if _is_storage_disabled() and self._uses_backing_store():
             raise OidcStorageError("OIDC credential storage is disabled")
         with _slot_mutex(cross_process=self._uses_backing_store()):
@@ -724,6 +1146,7 @@ class OidcCredentialStore:
             ):
                 return None
             current = self._reload()
+            file_entry = _slot_file_entry
             # The tenant is not token material: a tenant recorded during the
             # refresh is kept rather than failing it.
             if (
@@ -744,20 +1167,53 @@ class OidcCredentialStore:
                 ):
                     return None
                 pre_save_session_gen = _session_generation
-            self._save_or_restore(
-                tokens.model_copy(update={"tenant": current.tenant}), previous=current
+            outcome = self._save_or_restore(
+                tokens.model_copy(update={"tenant": current.tenant}),
+                previous=current,
+                file_entry=file_entry,
             )
             with _generation_lock:
                 _bump_slot_generation_locked()
                 if _session_generation != pre_save_session_gen:
                     return None
-                return pre_save_session_gen
+                return pre_save_session_gen, outcome
+
+    def _clear_and_bump_session_generation(
+        self, *, leftovers: bool = True, file_entry: str | None = None
+    ) -> None:
+        try:
+            if file_entry == _LINUX_FALLBACK_ENTRY and self._uses_backing_store():
+                self._clear_backing_store(
+                    leftovers=leftovers, file_entry=_LINUX_FALLBACK_ENTRY
+                )
+            else:
+                self._clear(leftovers=leftovers)
+        except _KeyringDeleteIncompleteError as exc:
+            _bump_session_generation_locked()
+            raise OidcStorageError(str(exc)) from None
+        _bump_session_generation_locked()
 
     def _clear_locked(self) -> None:
         if _is_storage_disabled() and self._uses_backing_store():
             raise OidcStorageError("OIDC credential storage is disabled")
         with _slot_mutex(cross_process=self._uses_backing_store()):
-            self._clear()
+            kind = (
+                _active_store_backend()[0]
+                if self._uses_backing_store()
+                else TokenStoreKind.MEMORY
+            )
+            self._mark_sign_out_pending_before_clear(
+                released_may_remain=self._uses_backing_store()
+                and is_windows()
+                and self._released_bundle_may_remain(kind)
+            )
+            try:
+                self._clear()
+            except _KeyringDeleteIncompleteError as exc:
+                self._finish_sign_out_pending(kind)
+                _bump_session_generation_locked()
+                raise OidcStorageError(str(exc)) from None
+            self._finish_sign_out_pending(kind)
             _bump_session_generation_locked()
 
     def _clear_if_current(
@@ -771,7 +1227,21 @@ class OidcCredentialStore:
                 and oidc_slot_generation() != expected_generation
             ):
                 return False
-            current = self._reload()
+            kind = (
+                _active_store_backend()[0]
+                if self._uses_backing_store()
+                else TokenStoreKind.MEMORY
+            )
+            macos_ssh_slot: _MacosSshSlotState | None = None
+            file_entry: str | None = None
+            if _macos_ssh_file_fallback_is_live(kind):
+                _set_cached(_UNLOADED)
+                macos_ssh_slot = self._read_macos_ssh_slots()
+                current = macos_ssh_slot.current
+                _set_cached(current, _cache_key(kind))
+            else:
+                current = self._reload()
+                file_entry = _slot_file_entry
             if (
                 current is None
                 or not current.same_session(expected)
@@ -785,47 +1255,159 @@ class OidcCredentialStore:
                 ):
                     return False
             # Another session's released copies stay for sign-out to revoke.
-            self._clear(leftovers=False)
-            _bump_session_generation_locked()
+            if macos_ssh_slot is not None:
+                self._clear_matching_macos_ssh_slots(expected, macos_ssh_slot)
+                _bump_session_generation_locked()
+            else:
+                self._clear_and_bump_session_generation(
+                    leftovers=False, file_entry=file_entry
+                )
             return True
 
+    def _clear_matching_macos_ssh_slots(
+        self, expected: OidcTokens, slot_state: _MacosSshSlotState
+    ) -> None:
+        """Delete only the macOS SSH keyring/fallback slot(s) holding ``expected``'s session."""
+        _set_cached(_UNLOADED)
+        delete_keyring = (
+            slot_state.keyring_tokens is not None
+            and slot_state.keyring_tokens.same_session(expected)
+        )
+        delete_fallback = (
+            slot_state.fallback_tokens is not None
+            and slot_state.fallback_tokens.same_session(expected)
+        )
+        if not delete_keyring and not delete_fallback:
+            raise OidcStorageError(
+                "Could not confirm which OIDC credential slot holds the session"
+            )
+        delete_error: OidcStorageError | None = None
+        if delete_keyring:
+            try:
+                self._delete_keyring_entry()
+            except OidcStorageError as exc:
+                delete_error = exc
+        if delete_fallback:
+            try:
+                self._delete_fallback_entry()
+            except OidcStorageError as exc:
+                if delete_error is None:
+                    delete_error = exc
+        error = delete_error or slot_state.fallback_error
+        if error is not None:
+            _bump_session_generation_locked()
+            raise OidcStorageError(str(error)) from None
+
+    def _read_overflow_leftover(self) -> tuple[OidcTokens | None, bool, bool]:
+        try:
+            raw = self._read_overflow_entry()
+        except _InvalidOidcFileError:
+            return None, False, False
+        except OidcStorageError:
+            return None, is_windows(), False
+        if raw is None:
+            return None, False, False
+        return _parse_leftover_tokens(raw), False, True
+
+    def _read_keyring_leftover(
+        self,
+        primary_kind: TokenStoreKind,
+        *,
+        include_fallback_keyring: bool = False,
+        skip_keyring_on_error: bool = False,
+    ) -> tuple[OidcTokens | None, bool, bool, bool]:
+        if not (_has_leftover_keyring_slot(primary_kind) or include_fallback_keyring):
+            return None, False, False, False
+        try:
+            raw = read_keyring_secret(_KEYRING_SERVICE, _KEYRING_ENTRY)
+        except KeyringLocked:
+            if skip_keyring_on_error:
+                _warn_skipped_keyring_sign_out(
+                    "OS keyring failed while reading leftover OIDC credentials"
+                )
+            return None, True, False, True
+        except (KeyringError, ImportError):
+            if skip_keyring_on_error:
+                _warn_skipped_keyring_sign_out(
+                    "OS keyring failed while reading leftover OIDC credentials"
+                )
+            return None, True, False, False
+        if raw is None:
+            return None, False, False, False
+        return _parse_leftover_tokens(_decode_stored_json(raw)), False, True, False
+
     def _read_leftover_stores(
-        self, primary_kind: TokenStoreKind
-    ) -> tuple[list[OidcTokens], bool]:
+        self,
+        primary_kind: TokenStoreKind,
+        *,
+        skip_keyring_on_error: bool = False,
+        primary_file_entry: str | None = None,
+    ) -> _LeftoverReadResult:
         """Read any leftover OIDC bundles in non-active persistent stores so
-        sign-out can revoke refresh tokens left behind from another mode, and
-        whether a sealed bundle stays unread because its key is.
+        sign-out can revoke refresh tokens left behind from another mode, along
+        with unread/presence flags for sealed, keyring, and 3.2.3 overflow slots.
         """
         if not self._uses_backing_store():
-            return [], False
-        reads: list[Callable[[], str | None]] = [self._read_overflow_entry]
-        if primary_kind is not TokenStoreKind.FILE:
+            return _LeftoverReadResult([])
+        reads: list[Callable[[], str | None]] = [self._read_fallback_entry]
+        if (
+            primary_kind is not TokenStoreKind.FILE
+            or primary_file_entry == _FALLBACK_ENTRY
+        ):
             reads.append(partial(self._read_file_entry, _OIDC_LOCAL_STORE.file))
         if not _seals_bundle(primary_kind):
             reads.append(self._read_sealed_entry)
-        if _has_leftover_keyring_slot(primary_kind):
-            reads.append(self._read_keyring_slot)
+        has_fallback_keyring = (
+            _auto_file_fallback_is_live(primary_kind)
+            and _OIDC_LOCAL_STORE.file.path.exists()
+            and os.environ.get(_DISABLE_KEYRING_ENV_VAR) != "1"
+            and has_keyring_backend()
+        )
         leftovers: list[OidcTokens] = []
+        overflow_tokens, overflow_unread, overflow_present = (
+            self._read_overflow_leftover()
+        )
+        if overflow_tokens is not None:
+            leftovers.append(overflow_tokens)
         sealed_unread = False
         for read in reads:
             try:
                 raw = read()
             except OidcKeyUnreadError:
-                sealed_unread = True
+                if skip_keyring_on_error:
+                    _warn_skipped_keyring_sign_out(
+                        "OS keyring failed while reading sealed OIDC credentials"
+                    )
+                else:
+                    sealed_unread = True
                 continue
             except OidcStorageError:
                 continue
-            if raw is None:
-                continue
-            try:
-                leftovers.append(OidcTokens.model_validate_json(raw))
-            except ValidationError:
-                pass
-        return leftovers, sealed_unread
+            if raw is not None and (parsed := _parse_leftover_tokens(raw)) is not None:
+                leftovers.append(parsed)
+        keyring_tokens, keyring_unread, keyring_present, keyring_locked = (
+            self._read_keyring_leftover(
+                primary_kind,
+                include_fallback_keyring=has_fallback_keyring,
+                skip_keyring_on_error=skip_keyring_on_error,
+            )
+        )
+        if keyring_tokens is not None:
+            leftovers.append(keyring_tokens)
+        return _LeftoverReadResult(
+            leftovers=leftovers,
+            sealed_unread=sealed_unread,
+            keyring_unread=keyring_unread,
+            keyring_locked=keyring_locked,
+            keyring_present=keyring_present,
+            overflow_unread=overflow_unread,
+            overflow_present=overflow_present,
+        )
 
     def _take_all_locked(self) -> list[OidcTokens]:
         if _is_storage_disabled() and self._uses_backing_store():
             raise OidcStorageError("OIDC credential storage is disabled")
+        skip_keyring_on_error = is_keyring_sign_out_skipped()
         with _slot_mutex(cross_process=self._uses_backing_store()):
             kind = (
                 _active_store_backend()[0]
@@ -833,6 +1415,8 @@ class OidcCredentialStore:
                 else TokenStoreKind.MEMORY
             )
             taken: list[OidcTokens] = []
+            primary_file_unread = False
+            primary_file_entry: str | None = None
             try:
                 # Sign-out never moves a keyring bundle: it is revoked as a leftover.
                 primary = (
@@ -840,15 +1424,32 @@ class OidcCredentialStore:
                     if _seals_bundle(kind)
                     else self._reload()
                 )
+                primary_file_entry = _slot_file_entry
             except OidcKeyUnreadError:
-                # Keep a bundle sign-out could not read: a retry revokes it.
-                raise
-            except OidcStorageError:
+                if not skip_keyring_on_error:
+                    # Keep a bundle sign-out could not read: a retry revokes it.
+                    raise
+                _warn_skipped_keyring_sign_out(
+                    "OS keyring failed while reading sealed OIDC credentials"
+                )
                 primary = None
+            except _InvalidOidcFileError:
+                primary = None
+            except OidcStorageError:
+                if skip_keyring_on_error and kind is TokenStoreKind.KEYRING:
+                    _warn_skipped_keyring_sign_out(
+                        "OS keyring failed while reading OIDC credentials"
+                    )
+                primary = None
+                primary_file_unread = kind is TokenStoreKind.FILE
             if primary is not None:
                 taken.append(primary)
-            leftovers, sealed_unread = self._read_leftover_stores(kind)
-            for leftover in leftovers:
+            leftover_state = self._read_leftover_stores(
+                kind,
+                skip_keyring_on_error=skip_keyring_on_error,
+                primary_file_entry=primary_file_entry,
+            )
+            for leftover in leftover_state.leftovers:
                 if not any(
                     existing.refresh_token == leftover.refresh_token
                     and (existing.issuer, existing.client_id)
@@ -856,15 +1457,96 @@ class OidcCredentialStore:
                     for existing in taken
                 ):
                     taken.append(leftover)
-            # Keep a sealed leftover sign-out could not read: a retry revokes it.
-            self._clear(keep_sealed=sealed_unread)
+            # Record incomplete sign-out before deleting the sealed/file store so
+            # a crash or marker write failure cannot reopen legacy auto-migration.
+            self._mark_sign_out_pending_before_clear(
+                released_may_remain=(
+                    leftover_state.keyring_unread
+                    or leftover_state.keyring_present
+                    or leftover_state.overflow_unread
+                    or leftover_state.overflow_present
+                )
+            )
+            # Keep any sealed, keyring, or overflow leftover sign-out could not
+            # read: a retry revokes it.
+            incomplete_message: str | None = None
+            keep_file_primary = primary_file_unread and leftover_state.overflow_unread
+            try:
+                if skip_keyring_on_error and self._uses_backing_store():
+                    self._clear_backing_store(
+                        keep_sealed=leftover_state.sealed_unread,
+                        keep_keyring=leftover_state.keyring_unread,
+                        keep_overflow=leftover_state.overflow_unread,
+                        keep_file_primary=keep_file_primary,
+                        skip_keyring_on_error=True,
+                    )
+                else:
+                    self._clear(
+                        keep_sealed=leftover_state.sealed_unread,
+                        keep_keyring=leftover_state.keyring_unread,
+                        keep_overflow=leftover_state.overflow_unread,
+                        keep_file_primary=keep_file_primary,
+                    )
+            except _KeyringDeleteIncompleteError as exc:
+                incomplete_message = str(exc)
             _bump_session_generation_locked()
-            # The next read moves a keyring bundle into an empty sealed file.
-            if sealed_unread or (
-                _seals_bundle(kind) and self._keyring_slot_may_hold_bundle(kind)
+            released_incomplete = self._finish_sign_out_pending(
+                kind,
+                keyring_unread=leftover_state.keyring_unread,
+                overflow_unread=leftover_state.overflow_unread,
+                skip_keyring_on_error=skip_keyring_on_error,
+            )
+            if incomplete_message is not None:
+                raise OidcSignOutIncompleteError(taken, incomplete_message)
+            keyring_unread_error = (
+                leftover_state.keyring_unread and not skip_keyring_on_error
+            )
+            if (
+                leftover_state.sealed_unread
+                or keyring_unread_error
+                or released_incomplete
             ):
-                raise OidcSignOutIncompleteError(taken)
+                message = (
+                    _keyring_sign_out_error_message(
+                        "Signed out locally, but leftover OIDC credentials in the OS "
+                        "keyring could not be verified",
+                        locked=leftover_state.keyring_locked,
+                    )
+                    if keyring_unread_error
+                    else None
+                )
+                raise OidcSignOutIncompleteError(taken, message=message)
             return taken
+
+    def _mark_sign_out_pending_before_clear(self, *, released_may_remain: bool) -> None:
+        if self._uses_backing_store() and is_windows() and released_may_remain:
+            _mark_sign_out_pending(raise_on_error=True)
+
+    def _finish_sign_out_pending(
+        self,
+        kind: TokenStoreKind,
+        *,
+        keyring_unread: bool = False,
+        overflow_unread: bool = False,
+        skip_keyring_on_error: bool = False,
+    ) -> bool:
+        """Finalize the Windows incomplete-sign-out marker after clearing storage.
+
+        Returns whether sign-out must still report incomplete because a released
+        Windows bundle (Credential Manager or 3.2.3 overflow) may remain.
+        """
+        if not self._uses_backing_store() or not is_windows():
+            return False
+        keyring_may_remain = keyring_unread or self._keyring_slot_may_hold_bundle(kind)
+        overflow_may_remain = overflow_unread or self._overflow_slot_may_hold_bundle()
+        if keyring_may_remain or overflow_may_remain:
+            if not _is_sign_out_pending():
+                _mark_sign_out_pending(raise_on_error=False)
+            return overflow_may_remain or (
+                keyring_may_remain and not skip_keyring_on_error
+            )
+        _clear_sign_out_pending()
+        return False
 
     async def _wait_for_worker[T](
         self, task: asyncio.Task[T], *, complete_on_cancel: bool = False
@@ -898,16 +1580,26 @@ class OidcCredentialStore:
         kind, _is_fallback = _active_store_backend()
         if kind is not TokenStoreKind.KEYRING:
             return self._load_now()
+        env = current_session_environment()
         key = _cache_key(kind)
+        read_name = (
+            f"{_KEYRING_READS_NAME}:fallback"
+            if _auto_file_fallback_is_live(kind)
+            else _KEYRING_READS_NAME
+        )
         answer = process_keyring_reads().read_entry(
-            _KEYRING_READS_NAME,
+            read_name,
             cached=partial(_cached_answer, key),
-            read=self._load_now,
-            remember_failure=lambda _error: _remember_failed_read(key),
+            read=partial(self._load_now_in_env, env),
+            remember_failure=lambda error: _remember_failed_read(key, error),
         )
         if isinstance(answer, OidcStorageError):
             raise answer
         return answer
+
+    def _load_now_in_env(self, env: SessionEnvironment | None) -> OidcTokens | None:
+        with using_session_environment(env):
+            return self._load_now()
 
     def _load_now(self) -> OidcTokens | None:
         """``_load``, reading the store whenever the cache cannot answer."""
@@ -919,8 +1611,10 @@ class OidcCredentialStore:
             cached_key, cached = _slot
             if cached is not _UNLOADED and cached_key == key:
                 return cast(OidcTokens | None, cached)
-            tokens = self._read(kind=kind, warn_fallback=is_fallback)
-            _set_cached(tokens, key)
+            tokens, file_entry = self._read_with_file_entry(
+                kind=kind, warn_fallback=is_fallback
+            )
+            _set_cached(tokens, key, file_entry=file_entry)
             return tokens
 
     def _reload(self) -> OidcTokens | None:
@@ -931,31 +1625,236 @@ class OidcCredentialStore:
     def _read(
         self, *, kind: TokenStoreKind | None = None, warn_fallback: bool | None = None
     ) -> OidcTokens | None:
+        tokens, _file_entry = self._read_with_file_entry(
+            kind=kind, warn_fallback=warn_fallback
+        )
+        return tokens
+
+    def _read_with_file_entry(
+        self, *, kind: TokenStoreKind | None = None, warn_fallback: bool | None = None
+    ) -> tuple[OidcTokens | None, str | None]:
         if kind is None or warn_fallback is None:
             kind, warn_fallback = _active_store_backend()
         if _seals_bundle(kind):
-            return self._read_sealed()
+            return self._read_sealed(), None
         if kind is TokenStoreKind.KEYRING:
+            if _linux_file_fallback_is_live(kind):
+                return self._read_keyring_with_linux_fallback(), None
+            if _macos_ssh_file_fallback_is_live(kind):
+                return self._read_keyring_with_macos_ssh_fallback(), None
             raw = self._read_keyring_slot()
-        else:
-            try:
-                raw = _OIDC_LOCAL_STORE.get(
-                    kind, _KEYRING_ENTRY, warn_fallback=warn_fallback
+            return (None if raw is None else _parse_tokens(raw)), None
+        try:
+            if (
+                kind is TokenStoreKind.FILE
+                and warn_fallback
+                and sys.platform.startswith("linux")
+            ):
+                return self._read_linux_auto_file_entries()
+            raw = _OIDC_LOCAL_STORE.get(
+                kind, _KEYRING_ENTRY, warn_fallback=warn_fallback
+            )
+            file_entry = (
+                _KEYRING_ENTRY
+                if raw is not None and kind is TokenStoreKind.FILE
+                else None
+            )
+        except InvalidTokenStoreFileError:
+            raise _InvalidOidcFileError("Stored OIDC credentials are invalid") from None
+        except TokenStoreError:
+            raise OidcStorageError(
+                "Could not read OIDC credentials from file store"
+            ) from None
+        return (None if raw is None else _parse_tokens(raw)), file_entry
+
+    def _read_linux_auto_file_entries(self) -> tuple[OidcTokens | None, str | None]:
+        """Resolve ``oidc_tokens.json`` in Linux auto mode without a keyring backend.
+
+        When both ``cli-oidc:v1:tokens`` and ``cli-oidc:v1:tokens:fallback``
+        coexist, compare recency and prefer ``:fallback`` on ties since only
+        auto mode writes it; keep the other entry as a leftover for sign-out.
+        If one entry holds invalid token JSON while the other is valid, ignore
+        the corrupt entry with a warning instead of hiding or failing to revoke
+        the valid session; fail closed when both entries are invalid.
+        """
+        fallback_raw = _OIDC_LOCAL_STORE.file.get(_FALLBACK_ENTRY, warn_fallback=True)
+        plain_raw = _OIDC_LOCAL_STORE.file.get(_KEYRING_ENTRY, warn_fallback=True)
+        if fallback_raw is None and plain_raw is None:
+            return None, None
+        fallback_tokens = (
+            _parse_leftover_tokens(fallback_raw) if fallback_raw is not None else None
+        )
+        plain_tokens = (
+            _parse_leftover_tokens(plain_raw) if plain_raw is not None else None
+        )
+        if fallback_tokens is None and plain_tokens is None:
+            raise OidcStorageError("Stored OIDC credentials are invalid")
+        if fallback_tokens is None:
+            if fallback_raw is not None:
+                logger.warning(
+                    "Ignoring invalid OIDC fallback entry in %s while plain entry is valid",
+                    _OIDC_LOCAL_STORE.file.path,
                 )
-            except InvalidTokenStoreFileError:
-                raise OidcStorageError("Stored OIDC credentials are invalid") from None
-            except TokenStoreError:
-                raise OidcStorageError(
-                    "Could not read OIDC credentials from file store"
-                ) from None
-        return None if raw is None else _parse_tokens(raw)
+            assert plain_tokens is not None
+            return plain_tokens, _KEYRING_ENTRY
+        if plain_tokens is None:
+            if plain_raw is not None:
+                logger.warning(
+                    "Ignoring invalid OIDC plain entry in %s while fallback entry is valid",
+                    _OIDC_LOCAL_STORE.file.path,
+                )
+            return fallback_tokens, _FALLBACK_ENTRY
+        if _tokens_supersede(plain_tokens, fallback_tokens):
+            return plain_tokens, _KEYRING_ENTRY
+        return fallback_tokens, _FALLBACK_ENTRY
+
+    def _read_keyring_with_linux_fallback(self) -> OidcTokens | None:
+        keyring_error = False
+        keyring_locked = False
+        raw: str | None = None
+        try:
+            raw = read_keyring_secret(_KEYRING_SERVICE, _KEYRING_ENTRY)
+        except KeyringLocked:
+            keyring_error = True
+            keyring_locked = True
+        except (KeyringError, ImportError):
+            keyring_error = True
+        if raw is not None:
+            keyring_tokens = _parse_tokens(_decode_stored_json(raw))
+            file_tokens = self._read_linux_fallback_tokens_if_valid()
+            if file_tokens is not None and _fallback_supersedes_keyring(
+                file_tokens, keyring_tokens
+            ):
+                return file_tokens
+            return keyring_tokens
+        fallback_raw = self._read_fallback_entry()
+        if fallback_raw is not None:
+            return _parse_tokens(fallback_raw)
+        if keyring_error:
+            raise OidcStorageError(
+                _keyring_storage_error_message(
+                    "read",
+                    "from keyring",
+                    locked=keyring_locked,
+                    include_linux_remedy=True,
+                )
+            ) from None
+        return None
+
+    def _read_linux_fallback_tokens_if_valid(self) -> OidcTokens | None:
+        try:
+            raw = _OIDC_LOCAL_STORE.file.get(_FALLBACK_ENTRY)
+        except TokenStoreError:
+            logger.warning(
+                "Ignoring unreadable OIDC token store file %s while keyring is available",
+                _OIDC_LOCAL_STORE.file.path,
+            )
+            return None
+        if raw is None:
+            return None
+        try:
+            return OidcTokens.model_validate_json(raw)
+        except ValidationError:
+            logger.warning(
+                "Ignoring invalid OIDC token store file %s while keyring is available",
+                _OIDC_LOCAL_STORE.file.path,
+            )
+            return None
+
+    def _read_macos_ssh_slots(self) -> _MacosSshSlotState:
+        keyring_tokens: OidcTokens | None = None
+        keyring_error: OidcStorageError | None = None
+        try:
+            raw = self._read_keyring_slot()
+        except OidcStorageError as exc:
+            keyring_error = exc
+        else:
+            if raw is not None:
+                keyring_tokens = _parse_tokens(raw)
+
+        fallback_tokens: OidcTokens | None = None
+        fallback_error: OidcStorageError | None = None
+        try:
+            fallback_raw = self._read_fallback_entry()
+        except OidcStorageError as exc:
+            fallback_error = exc
+        else:
+            if fallback_raw is not None:
+                try:
+                    fallback_tokens = _parse_tokens(fallback_raw)
+                except OidcStorageError as exc:
+                    fallback_error = exc
+
+        if keyring_tokens is not None:
+            current = (
+                fallback_tokens
+                if fallback_tokens is not None
+                and _fallback_supersedes_keyring(fallback_tokens, keyring_tokens)
+                else keyring_tokens
+            )
+            return _MacosSshSlotState(
+                current=current,
+                keyring_tokens=keyring_tokens,
+                keyring_error=None,
+                fallback_tokens=fallback_tokens,
+                fallback_error=fallback_error,
+            )
+
+        if fallback_error is not None:
+            raise fallback_error
+        if fallback_tokens is not None:
+            return _MacosSshSlotState(
+                current=fallback_tokens,
+                keyring_tokens=None,
+                keyring_error=keyring_error,
+                fallback_tokens=fallback_tokens,
+                fallback_error=None,
+            )
+        if keyring_error is not None:
+            raise keyring_error
+        return _MacosSshSlotState(
+            current=None,
+            keyring_tokens=None,
+            keyring_error=None,
+            fallback_tokens=None,
+            fallback_error=None,
+        )
+
+    def _read_keyring_with_macos_ssh_fallback(self) -> OidcTokens | None:
+        slot_state = self._read_macos_ssh_slots()
+        if (
+            slot_state.keyring_tokens is not None
+            and slot_state.fallback_error is not None
+        ):
+            logger.warning(
+                "Ignoring unreadable or invalid OIDC token store file %s "
+                "while keyring is available",
+                _OIDC_LOCAL_STORE.file.path,
+            )
+        return slot_state.current
+
+    def _read_fallback_entry(self) -> str | None:
+        try:
+            return _OIDC_LOCAL_STORE.file.get(_FALLBACK_ENTRY)
+        except InvalidTokenStoreFileError:
+            raise OidcStorageError(
+                "Stored OIDC credentials in file store are invalid"
+            ) from None
+        except TokenStoreError:
+            raise OidcStorageError(
+                "Could not read OIDC credentials from file store"
+            ) from None
 
     def _read_keyring_slot(self) -> str | None:
         try:
             raw = read_keyring_secret(_KEYRING_SERVICE, _KEYRING_ENTRY)
+        except KeyringLocked:
+            raise OidcStorageError(
+                _keyring_storage_error_message("read", "from keyring", locked=True)
+            ) from None
         except (KeyringError, ImportError):
             raise OidcStorageError(
-                "Could not read OIDC credentials from keyring"
+                _keyring_storage_error_message("read", "from keyring")
             ) from None
         return None if raw is None else _decode_stored_json(raw)
 
@@ -966,6 +1865,25 @@ class OidcCredentialStore:
             return read_keyring_secret(_KEYRING_SERVICE, _KEYRING_ENTRY) is not None
         except (KeyringError, ImportError):
             return True
+
+    def _overflow_slot_may_hold_bundle(self) -> bool:
+        try:
+            return self._read_overflow_entry() is not None
+        except _InvalidOidcFileError:
+            return False
+        except OidcStorageError:
+            return True
+
+    def _released_bundle_may_remain(
+        self,
+        primary_kind: TokenStoreKind,
+        *,
+        keyring_unread: bool = False,
+        overflow_unread: bool = False,
+    ) -> bool:
+        if keyring_unread or self._keyring_slot_may_hold_bundle(primary_kind):
+            return True
+        return overflow_unread or self._overflow_slot_may_hold_bundle()
 
     def _read_file_entry(self, store: FileTokenStore) -> str | None:
         entry = _SEALED_ENTRY if store is _SEALED_STORE else _KEYRING_ENTRY
@@ -982,7 +1900,7 @@ class OidcCredentialStore:
         try:
             return _OIDC_LOCAL_STORE.file.get(_OVERFLOW_ENTRY)
         except InvalidTokenStoreFileError:
-            raise OidcStorageError("Stored OIDC credentials are invalid") from None
+            raise _InvalidOidcFileError("Stored OIDC credentials are invalid") from None
         except TokenStoreError:
             raise OidcStorageError(
                 "Could not read OIDC credentials from file store"
@@ -999,9 +1917,15 @@ class OidcCredentialStore:
                 return tokens
             return self._drop_released_copies(tokens)
         # Released versions kept the bundle in Credential Manager, or in
-        # plaintext beside it when too large (3.2.3).
-        if not migrate or (
-            self._read_keyring_slot() is None and self._read_overflow_entry() is None
+        # plaintext beside it when too large (3.2.3). Never auto-migrate while
+        # a prior sign-out left an unrevoked legacy bundle behind.
+        if (
+            not migrate
+            or _is_sign_out_pending()
+            or (
+                self._read_keyring_slot() is None
+                and self._read_overflow_entry() is None
+            )
         ):
             return None
         return self._move_released_bundle()
@@ -1012,6 +1936,8 @@ class OidcCredentialStore:
         with _released_refresh_lock(), _slot_mutex(cross_process=True):
             if (sealed := self._read_file_entry(_SEALED_STORE)) is not None:
                 return _open_sealed(sealed)
+            if _is_sign_out_pending():
+                return None
             in_keyring = self._read_keyring_slot()
             if in_keyring is None:
                 if (raw := self._read_overflow_entry()) is None:
@@ -1116,40 +2042,111 @@ class OidcCredentialStore:
                 "Could not save OIDC credentials to file store"
             ) from None
 
-    def _save_or_restore(self, updated: OidcTokens, *, previous: OidcTokens) -> None:
+    def _save_or_restore(
+        self,
+        updated: OidcTokens,
+        *,
+        previous: OidcTokens,
+        file_entry: str | None = None,
+    ) -> OidcSaveOutcome | None:
+        def _write(bundle: OidcTokens) -> OidcSaveOutcome | None:
+            if file_entry == _LINUX_FALLBACK_ENTRY and self._uses_backing_store():
+                return self._save_backing_store(
+                    bundle, file_entry=_LINUX_FALLBACK_ENTRY
+                )
+            return self._save(bundle)
+
         try:
-            self._save(updated)
+            return _write(updated)
         except OidcStorageError:
             # On macOS, writing recreates the Keychain item (delete then add).
             # Best-effort restore ``previous`` if the add failed so a transient
             # write error does not drop the refresh token.
             try:
-                self._save(previous)
+                _write(previous)
             except OidcStorageError:
                 pass
             raise
 
-    def _save(self, tokens: OidcTokens) -> None:
+    def _save(self, tokens: OidcTokens) -> OidcSaveOutcome | None:
+        return self._save_backing_store(tokens)
+
+    def _save_keyring_store(
+        self, kind: TokenStoreKind, tokens: OidcTokens
+    ) -> OidcSaveOutcome:
+        try:
+            write_keyring_secret(
+                _KEYRING_SERVICE, _KEYRING_ENTRY, _encode_stored_json(tokens)
+            )
+        except KeyringLocked as exc:
+            if _macos_ssh_file_fallback_is_live(kind):
+                storage_notice = self._write_macos_ssh_fallback_entry(tokens)
+                return OidcSaveOutcome(
+                    token_store="macos_ssh_file_fallback",
+                    fallback_reason=classify_keyring_error(exc),
+                    storage_notice=storage_notice,
+                )
+            raise OidcStorageError(
+                _keyring_storage_error_message("save", "to keyring", locked=True)
+            ) from None
+        except (KeyringError, ImportError) as exc:
+            if _linux_file_fallback_is_live(kind):
+                self._write_linux_fallback_entry(tokens)
+                return OidcSaveOutcome(
+                    token_store="linux_file_fallback",
+                    fallback_reason=classify_keyring_error(exc),
+                )
+            if _macos_ssh_file_fallback_is_live(kind):
+                storage_notice = self._write_macos_ssh_fallback_entry(tokens)
+                return OidcSaveOutcome(
+                    token_store="macos_ssh_file_fallback",
+                    fallback_reason=classify_keyring_error(exc),
+                    storage_notice=storage_notice,
+                )
+            raise OidcStorageError(
+                _keyring_storage_error_message("save", "to keyring")
+            ) from None
+        if _auto_file_fallback_is_live(kind):
+            try:
+                self._delete_fallback_entry()
+            except OidcStorageError:
+                logger.warning(
+                    "Could not remove stale OIDC fallback file %s after keyring save",
+                    _OIDC_LOCAL_STORE.file.path,
+                )
+        return OidcSaveOutcome(token_store="keyring")
+
+    def _save_backing_store(
+        self, tokens: OidcTokens, *, file_entry: str = _KEYRING_ENTRY
+    ) -> OidcSaveOutcome | None:
         if _is_storage_disabled():
             raise OidcStorageError("OIDC credential storage is disabled")
         kind, is_fallback = _active_store_backend()
         _set_cached(_UNLOADED)
+        outcome: OidcSaveOutcome
+        cached_file_entry: str | None = None
         if _seals_bundle(kind):
             self._write_sealed(tokens)
+            # Keep the pending marker while an unrevoked legacy keyring or
+            # 3.2.3 overflow entry may still exist so a later
+            # clear_if_current() cannot resurrect it.
+            if _is_sign_out_pending() and not self._released_bundle_may_remain(kind):
+                _clear_sign_out_pending()
+            outcome = OidcSaveOutcome(token_store="sealed_file")
         elif kind is TokenStoreKind.KEYRING:
-            try:
-                write_keyring_secret(
-                    _KEYRING_SERVICE, _KEYRING_ENTRY, _encode_stored_json(tokens)
-                )
-            except (KeyringError, ImportError):
-                raise OidcStorageError(
-                    "Could not save OIDC credentials to keyring"
-                ) from None
+            outcome = self._save_keyring_store(kind, tokens)
         else:
+            target_entry = (
+                file_entry
+                if kind is TokenStoreKind.FILE
+                and is_fallback
+                and sys.platform.startswith("linux")
+                else _KEYRING_ENTRY
+            )
             try:
                 _OIDC_LOCAL_STORE.set(
                     kind,
-                    _KEYRING_ENTRY,
+                    target_entry,
                     tokens.model_dump_json(),
                     warn_fallback=is_fallback,
                 )
@@ -1157,7 +2154,59 @@ class OidcCredentialStore:
                 raise OidcStorageError(
                     "Could not save OIDC credentials to file store"
                 ) from None
-        _set_cached(tokens, _cache_key(kind))
+            if kind is TokenStoreKind.FILE:
+                cached_file_entry = target_entry
+            outcome = OidcSaveOutcome(
+                token_store="memory" if kind is TokenStoreKind.MEMORY else "file"
+            )
+        _set_cached(tokens, _cache_key(kind), file_entry=cached_file_entry)
+        return outcome
+
+    def _write_linux_fallback_entry(self, tokens: OidcTokens) -> None:
+        file = _OIDC_LOCAL_STORE.file
+        try:
+            file.set(_FALLBACK_ENTRY, tokens.model_dump_json())
+        except TokenStoreError:
+            raise OidcStorageError(
+                "Could not save OIDC credentials to file store"
+            ) from None
+        logger.warning(
+            "OS keyring failed while saving OIDC credentials on Linux; "
+            "falling back to %s (mode 0600). Set %s=keyring to require the keyring "
+            "or %s=memory to keep tokens in memory only.",
+            file.path,
+            TOKEN_STORE_ENV_VAR,
+            TOKEN_STORE_ENV_VAR,
+        )
+        try:
+            # Best-effort delete any stale keyring entry so a later-unlocked
+            # keyring cannot shadow the newer file-backed session.
+            delete_keyring_secret(_KEYRING_SERVICE, _KEYRING_ENTRY)
+        except (PasswordDeleteError, KeyringError, ImportError):
+            logger.debug(
+                "Could not delete stale OIDC credentials from OS keyring after "
+                "Linux file fallback"
+            )
+
+    def _write_macos_ssh_fallback_entry(self, tokens: OidcTokens) -> str:
+        file = _OIDC_LOCAL_STORE.file
+        try:
+            file.set(_FALLBACK_ENTRY, tokens.model_dump_json())
+        except TokenStoreError:
+            raise OidcStorageError(
+                "Could not save OIDC credentials to file store"
+            ) from None
+        _warn_macos_ssh_file_fallback_once(file.path)
+        return _macos_ssh_fallback_notice(file.path)
+
+    def _delete_fallback_entry(self) -> None:
+        # Delete only our fallback entry under the file lock, never an explicit file session.
+        try:
+            _OIDC_LOCAL_STORE.file.delete(_FALLBACK_ENTRY)
+        except TokenStoreError:
+            raise OidcStorageError(
+                "Could not remove OIDC credentials from file store"
+            ) from None
 
     def _delete_keyring_entry(self) -> None:
         try:
@@ -1166,32 +2215,72 @@ class OidcCredentialStore:
             # macOS wraps access-denied errors too; only a confirmed miss is safe.
             try:
                 remaining = read_keyring_secret(_KEYRING_SERVICE, _KEYRING_ENTRY)
+            except KeyringLocked:
+                raise OidcStorageError(
+                    _keyring_storage_error_message(
+                        "verify removal of",
+                        "from keyring",
+                        locked=True,
+                        for_sign_out=True,
+                    )
+                ) from None
             except (KeyringError, ImportError):
                 raise OidcStorageError(
-                    "Could not verify removal of OIDC credentials from keyring"
+                    _keyring_storage_error_message(
+                        "verify removal of",
+                        "from keyring",
+                        include_linux_remedy=True,
+                        for_sign_out=True,
+                    )
                 ) from None
             if remaining is not None:
                 raise OidcStorageError(
-                    "Could not remove OIDC credentials from keyring"
+                    _keyring_storage_error_message(
+                        "remove",
+                        "from keyring",
+                        include_linux_remedy=True,
+                        for_sign_out=True,
+                    )
                 ) from None
+        except KeyringLocked:
+            raise OidcStorageError(
+                _keyring_storage_error_message(
+                    "remove", "from keyring", locked=True, for_sign_out=True
+                )
+            ) from None
         except (KeyringError, ImportError):
             raise OidcStorageError(
-                "Could not remove OIDC credentials from keyring"
+                _keyring_storage_error_message(
+                    "remove",
+                    "from keyring",
+                    include_linux_remedy=True,
+                    for_sign_out=True,
+                )
             ) from None
 
-    def _clear_leftover_file(self) -> None:
-        try:
-            _OIDC_LOCAL_STORE.file.delete(_KEYRING_ENTRY)
-        except UnsupportedTokenStoreVersionError:
-            logger.warning(
-                "Leaving newer-version OIDC token store file %s untouched during sign-out",
-                _OIDC_LOCAL_STORE.file.path,
-            )
-        except TokenStoreError:
-            logger.warning(
-                "Could not clear leftover OIDC token store file %s during sign-out",
-                _OIDC_LOCAL_STORE.file.path,
-            )
+    def _clear_leftover_file(
+        self,
+        *,
+        entries: tuple[str, ...] = _OIDC_FILE_ENTRIES,
+        keep_overflow: bool = False,
+    ) -> None:
+        if keep_overflow:
+            entries = tuple(entry for entry in entries if entry != _OVERFLOW_ENTRY)
+        for entry in entries:
+            try:
+                _OIDC_LOCAL_STORE.file.delete(entry)
+            except UnsupportedTokenStoreVersionError:
+                logger.warning(
+                    "Leaving newer-version OIDC token store file %s untouched during sign-out",
+                    _OIDC_LOCAL_STORE.file.path,
+                )
+                return
+            except TokenStoreError:
+                logger.warning(
+                    "Could not clear leftover OIDC token store file %s during sign-out",
+                    _OIDC_LOCAL_STORE.file.path,
+                )
+                return
 
     def _clear_leftover_sealed_file(self) -> None:
         try:
@@ -1202,23 +2291,203 @@ class OidcCredentialStore:
                 _SEALED_STORE.path,
             )
 
-    def _clear_leftover_keyring(self) -> None:
+    @staticmethod
+    def _warn_leftover_keyring_clear(*, skip_keyring_on_error: bool) -> None:
+        if skip_keyring_on_error:
+            _warn_skipped_keyring_sign_out(
+                "Could not clear leftover OIDC credentials from OS keyring"
+            )
+        else:
+            logger.warning(
+                "Could not clear leftover OIDC credentials from OS keyring during sign-out"
+            )
+
+    def _clear_leftover_keyring(
+        self, *, fail_closed: bool = False, skip_keyring_on_error: bool = False
+    ) -> None:
         if os.environ.get(_DISABLE_KEYRING_ENV_VAR) == "1" or not has_keyring_backend():
             return
         try:
             if read_keyring_secret(_KEYRING_SERVICE, _KEYRING_ENTRY) is None:
                 return
             self._delete_keyring_entry()
-        except (KeyringError, ImportError, OidcStorageError):
-            logger.warning(
-                "Could not clear leftover OIDC credentials from OS keyring during sign-out"
+        except KeyringLocked:
+            if fail_closed and not skip_keyring_on_error:
+                raise _KeyringDeleteIncompleteError(
+                    _keyring_storage_error_message(
+                        "remove", "from keyring", locked=True, for_sign_out=True
+                    )
+                ) from None
+            self._warn_leftover_keyring_clear(
+                skip_keyring_on_error=skip_keyring_on_error
+            )
+        except OidcStorageError as exc:
+            if fail_closed and not skip_keyring_on_error:
+                raise _KeyringDeleteIncompleteError(str(exc)) from None
+            self._warn_leftover_keyring_clear(
+                skip_keyring_on_error=skip_keyring_on_error
+            )
+        except (KeyringError, ImportError):
+            if fail_closed and not skip_keyring_on_error:
+                raise _KeyringDeleteIncompleteError(
+                    _keyring_storage_error_message(
+                        "remove",
+                        "from keyring",
+                        include_linux_remedy=True,
+                        for_sign_out=True,
+                    )
+                ) from None
+            self._warn_leftover_keyring_clear(
+                skip_keyring_on_error=skip_keyring_on_error
             )
 
-    def _clear(self, *, leftovers: bool = True, keep_sealed: bool = False) -> None:
+    def _clear_local_store(
+        self,
+        kind: TokenStoreKind,
+        *,
+        leftovers: bool,
+        keep_sealed: bool,
+        keep_keyring: bool = False,
+        keep_overflow: bool = False,
+        keep_file_primary: bool = False,
+        skip_keyring_on_error: bool = False,
+        file_entry: str = _KEYRING_ENTRY,
+    ) -> bool:
+        file_primary_kept = kind is TokenStoreKind.FILE and keep_file_primary
+        primary_entry = (
+            file_entry
+            if kind is TokenStoreKind.FILE and not leftovers
+            else _KEYRING_ENTRY
+        )
+        if not file_primary_kept:
+            try:
+                _OIDC_LOCAL_STORE.delete(kind, primary_entry)
+            except TokenStoreError:
+                if not (kind is TokenStoreKind.FILE and keep_overflow):
+                    raise OidcStorageError(
+                        "Could not remove OIDC credentials from file store"
+                    ) from None
+                file_primary_kept = True
+                logger.warning(
+                    "Could not remove OIDC credentials from %s during incomplete sign-out",
+                    _OIDC_LOCAL_STORE.file.path,
+                )
+        if not leftovers:
+            return file_primary_kept
+        if kind is TokenStoreKind.FILE:
+            try:
+                self._delete_fallback_entry()
+            except OidcStorageError:
+                if not keep_overflow:
+                    raise
+                logger.warning(
+                    "Could not remove fallback OIDC credentials from %s during incomplete sign-out",
+                    _OIDC_LOCAL_STORE.file.path,
+                )
+            if not keep_overflow:
+                self._clear_leftover_file(
+                    entries=(_OVERFLOW_ENTRY,), keep_overflow=False
+                )
+        elif kind is TokenStoreKind.MEMORY:
+            self._clear_leftover_file(keep_overflow=keep_overflow)
+        if not keep_sealed:
+            self._clear_leftover_sealed_file()
+        # Clear any leftover OS keyring entry from an earlier auto-mode
+        # sign-in when signing out with forced file/memory storage; fail
+        # closed if the keyring cannot be checked or cleared so a stale
+        # keyring session cannot silently resurrect once it recovers.
+        if not keep_keyring:
+            self._clear_leftover_keyring(
+                fail_closed=True, skip_keyring_on_error=skip_keyring_on_error
+            )
+        return file_primary_kept
+
+    def _clear_keyring_store(
+        self,
+        kind: TokenStoreKind,
+        *,
+        leftovers: bool,
+        keep_sealed: bool,
+        keep_keyring: bool = False,
+        keep_overflow: bool = False,
+        skip_keyring_on_error: bool = False,
+    ) -> None:
+        if not _auto_file_fallback_is_live(kind):
+            if not keep_keyring:
+                try:
+                    self._delete_keyring_entry()
+                except OidcStorageError:
+                    if not skip_keyring_on_error:
+                        raise
+                    _warn_skipped_keyring_sign_out(
+                        "Could not remove OIDC credentials from OS keyring"
+                    )
+            if leftovers:
+                # Clear any leftover file store written by a prior headless/SSH or
+                # forced-file session so stale refresh tokens cannot resurface.
+                self._clear_leftover_file(keep_overflow=keep_overflow)
+                if not keep_sealed:
+                    self._clear_leftover_sealed_file()
+            return
+        delete_error: OidcStorageError | None = None
+        if not keep_keyring:
+            try:
+                self._delete_keyring_entry()
+            except OidcStorageError as exc:
+                if skip_keyring_on_error:
+                    _warn_skipped_keyring_sign_out(
+                        "Could not remove OIDC credentials from OS keyring"
+                    )
+                else:
+                    delete_error = exc
+        try:
+            self._delete_fallback_entry()
+        except OidcStorageError as exc:
+            if delete_error is None:
+                delete_error = exc
+        if leftovers:
+            self._clear_leftover_file(
+                entries=(_KEYRING_ENTRY, _OVERFLOW_ENTRY), keep_overflow=keep_overflow
+            )
+            if not keep_sealed:
+                self._clear_leftover_sealed_file()
+        if delete_error is not None:
+            raise _KeyringDeleteIncompleteError(str(delete_error)) from None
+
+    def _clear(
+        self,
+        *,
+        leftovers: bool = True,
+        keep_sealed: bool = False,
+        keep_keyring: bool = False,
+        keep_overflow: bool = False,
+        keep_file_primary: bool = False,
+    ) -> None:
+        self._clear_backing_store(
+            leftovers=leftovers,
+            keep_sealed=keep_sealed,
+            keep_keyring=keep_keyring,
+            keep_overflow=keep_overflow,
+            keep_file_primary=keep_file_primary,
+            skip_keyring_on_error=False,
+        )
+
+    def _clear_backing_store(
+        self,
+        *,
+        leftovers: bool = True,
+        keep_sealed: bool = False,
+        keep_keyring: bool = False,
+        keep_overflow: bool = False,
+        keep_file_primary: bool = False,
+        skip_keyring_on_error: bool = False,
+        file_entry: str = _KEYRING_ENTRY,
+    ) -> None:
         if _is_storage_disabled():
             raise OidcStorageError("OIDC credential storage is disabled")
         kind, _is_fallback = _active_store_backend()
         _set_cached(_UNLOADED)
+        file_primary_kept = False
         if _seals_bundle(kind):
             try:
                 _SEALED_STORE.delete(_SEALED_ENTRY)
@@ -1227,31 +2496,74 @@ class OidcCredentialStore:
                     "Could not remove OIDC credentials from file store"
                 ) from None
             if leftovers:
-                self._clear_leftover_file()
+                self._clear_leftover_file(keep_overflow=keep_overflow)
                 # Only a leftover here: sign-out fails when it stays.
-                self._clear_leftover_keyring()
+                if not keep_keyring:
+                    self._clear_leftover_keyring(
+                        skip_keyring_on_error=skip_keyring_on_error
+                    )
         elif kind is TokenStoreKind.KEYRING:
-            self._delete_keyring_entry()
-            # Clear any leftover file store written by a prior headless/SSH or
-            # forced-file session so stale refresh tokens cannot resurface.
-            self._clear_leftover_file()
-            if not keep_sealed:
-                self._clear_leftover_sealed_file()
+            self._clear_keyring_store(
+                kind,
+                leftovers=leftovers,
+                keep_sealed=keep_sealed,
+                keep_keyring=keep_keyring,
+                keep_overflow=keep_overflow,
+                skip_keyring_on_error=skip_keyring_on_error,
+            )
         else:
-            try:
-                _OIDC_LOCAL_STORE.delete(kind, _KEYRING_ENTRY)
-            except TokenStoreError:
-                raise OidcStorageError(
-                    "Could not remove OIDC credentials from file store"
-                ) from None
-            if kind is TokenStoreKind.MEMORY:
-                self._clear_leftover_file()
-            if not keep_sealed:
-                self._clear_leftover_sealed_file()
-            # Clear any leftover OS keyring entry from an earlier auto-mode
-            # sign-in when signing out with forced file/memory storage.
-            self._clear_leftover_keyring()
-        _set_cached(None, _cache_key(kind))
+            file_primary_kept = self._clear_local_store(
+                kind,
+                leftovers=leftovers,
+                keep_sealed=keep_sealed,
+                keep_keyring=keep_keyring,
+                keep_overflow=keep_overflow,
+                keep_file_primary=keep_file_primary,
+                skip_keyring_on_error=skip_keyring_on_error,
+                file_entry=file_entry,
+            )
+        if not file_primary_kept:
+            _set_cached(None, _cache_key(kind))
+
+
+def _sign_out_pending_path() -> Path:
+    local_app_data = os.environ.get("LOCALAPPDATA", "").strip()
+    if local_app_data:
+        return (
+            Path(local_app_data) / _WINDOWS_USER_DIR_NAME / _SIGN_OUT_PENDING_FILE_NAME
+        )
+    return OIDC_SEALED_TOKENS_FILE.path.with_name(_SIGN_OUT_PENDING_FILE_NAME)
+
+
+def _is_sign_out_pending() -> bool:
+    try:
+        os.lstat(_sign_out_pending_path())
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    return True
+
+
+def _mark_sign_out_pending(*, raise_on_error: bool) -> None:
+    path = _sign_out_pending_path()
+    try:
+        ensure_private_dir(path.parent)
+        atomic_write_bytes(path, b"1\n", mode=0o600)
+    except OSError:
+        if raise_on_error:
+            raise OidcStorageError(
+                "Could not record incomplete OIDC sign-out state"
+            ) from None
+        logger.warning("Could not record incomplete OIDC sign-out state at %s", path)
+
+
+def _clear_sign_out_pending() -> None:
+    path = _sign_out_pending_path()
+    try:
+        path.unlink(missing_ok=True)
+    except OSError:
+        logger.warning("Could not clear incomplete OIDC sign-out state at %s", path)
 
 
 def _key_lock_path() -> Path:
@@ -1289,6 +2601,13 @@ def _parse_tokens(raw: str) -> OidcTokens:
     except ValidationError:
         # Validation errors can embed the entire stored token bundle.
         raise OidcStorageError("Stored OIDC credentials are invalid") from None
+
+
+def _parse_leftover_tokens(raw: str) -> OidcTokens | None:
+    try:
+        return OidcTokens.model_validate_json(raw)
+    except ValidationError:
+        return None
 
 
 def _encode_stored_json(tokens: OidcTokens) -> str:
@@ -1329,10 +2648,14 @@ def _bump_session_generation_locked() -> None:
 
 
 def _set_cached(
-    value: OidcTokens | None | object, key: _CacheKey | None = None
+    value: OidcTokens | None | object,
+    key: _CacheKey | None = None,
+    *,
+    file_entry: str | None = None,
 ) -> None:
-    global _slot, _failed_read
+    global _slot, _slot_file_entry, _failed_read
     _slot = (None if value is _UNLOADED else key, value)
+    _slot_file_entry = None if value is _UNLOADED else file_entry
     _failed_read = None
 
 
@@ -1349,16 +2672,28 @@ def _cached_answer(key: _CacheKey) -> tuple[OidcTokens | None | OidcStorageError
         and failed[0] == key
         and time.monotonic() - failed[1] < READ_FAILURE_TTL_SECONDS
     ):
-        return OidcStorageError("Could not read OIDC credentials from keyring"), False
+        message = failed[2]
+        if sys.platform == "darwin" and message.startswith(
+            "Could not read OIDC credentials from keyring"
+        ):
+            message = _keyring_error_message(
+                "Could not read OIDC credentials from keyring", context="read"
+            )
+        return (OidcStorageError(message), False)
     return (
         OidcSessionUnreadError("The OS keyring has not answered for OIDC credentials"),
         True,
     )
 
 
-def _remember_failed_read(key: _CacheKey) -> None:
+def _remember_failed_read(key: _CacheKey, error: Exception | None = None) -> None:
     global _failed_read
-    _failed_read = (key, time.monotonic())
+    message = (
+        str(error)
+        if isinstance(error, OidcStorageError) and str(error)
+        else _keyring_storage_error_message("read", "from keyring")
+    )
+    _failed_read = (key, time.monotonic(), message)
 
 
 def clear_oidc_token_cache() -> None:
@@ -1366,18 +2701,26 @@ def clear_oidc_token_cache() -> None:
     with _slot_lock:
         _set_cached(_UNLOADED)
         forget_cached_encryption_key()
+    service_mod = sys.modules.get("vibe.setup.auth._oidc_service")
+    reset = getattr(service_mod, "reset_refresh_fallback_telemetry", None)
+    if callable(reset):
+        reset()
 
 
 __all__ = [
     "OidcCredentialStore",
+    "OidcFallbackReason",
+    "OidcSaveOutcome",
     "OidcSessionUnreadError",
     "OidcSignOutIncompleteError",
     "OidcStorageError",
     "OidcTenant",
+    "OidcTokenStoreOutcome",
     "OidcTokens",
     "bump_oidc_slot_generation",
     "clear_oidc_token_cache",
     "is_oidc_storage_disabled",
     "oidc_session_generation",
     "oidc_slot_generation",
+    "reset_oidc_ssh_fallback_warning",
 ]
