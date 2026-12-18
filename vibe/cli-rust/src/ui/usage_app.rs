@@ -12,12 +12,13 @@ use super::theme::on_bg;
 use super::{bottom_app, hint_line};
 use crate::app::App;
 use crate::hints;
+use crate::server::format_rate;
 use crate::usage_app::{self, Stat};
 use crate::utils::text::{format_compact_count, thousands, wrap_hard};
 
 const CLOSE_HINTS: &[hints::Hint] = &[hints::CLOSE];
-/// Box rows: border, three plan rows, blank, statistics title, six statistics, blank, hint, border.
-const BOX_HEIGHT: u16 = 15;
+/// Box rows: border, three plan rows, blank, statistics title, eight statistics, blank, hint, border.
+const BOX_HEIGHT: u16 = 17;
 /// The statistics' label column.
 const LABEL_WIDTH: usize = 27;
 /// The plan gauge never grows past this many cells.
@@ -124,6 +125,10 @@ fn stat_row((label, stat): (&'static str, Stat)) -> Line<'static> {
                     on_bg::muted(),
                 ));
             }
+        }
+        Stat::Rate(None) => row.push(Span::styled("-".to_owned(), strong())),
+        Stat::Rate(Some(rate)) => {
+            row.push(Span::styled(format_rate(rate), strong()));
         }
     }
     Line::from(row)
